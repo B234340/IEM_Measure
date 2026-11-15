@@ -47,8 +47,9 @@ def _safe_filename(s: str) -> str:
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, asio_enabled: bool = False):
+    def __init__(self, asio_enabled: bool = False, open_path: str | None = None):
         super().__init__()
+        self._open_path = open_path
         self.settings = app_settings()
         self.asio_enabled = asio_enabled
         self.theme = THEMES.get(self.settings.value("theme", "dark"), THEMES["dark"])
@@ -829,19 +830,26 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"自動保存に失敗: {e}", 5000)
 
     def _restore_autosave(self):
+        """Restore the last session, then open a project given on the command line.
+
+        Restoring first means unsaved work from the last session triggers the
+        normal "save changes?" prompt instead of being silently replaced.
+        """
         p = self._autosave_path()
-        if not p.exists():
-            return self._sync_list()
-        try:
-            traces, view = load_project(p)
-        except Exception:
-            return self._sync_list()
-        self.traces = traces
-        self.project_path = view.get("project_path")
-        self._restore_view(view)
+        if p.exists():
+            try:
+                traces, view = load_project(p)
+                self.traces = traces
+                self.project_path = view.get("project_path")
+                self._restore_view(view)
+                self.dirty = bool(view.get("dirty", False))
+            except Exception:
+                pass
         self._sync_list()
-        self.dirty = bool(view.get("dirty", False))
         self._update_title()
+        if self._open_path:
+            path, self._open_path = self._open_path, None
+            self.open_project(path)
 
     def _confirm_discard(self) -> bool:
         if not self.dirty or not self.traces:

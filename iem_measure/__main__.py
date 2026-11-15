@@ -1,4 +1,6 @@
 import sys
-from .app import main
 
-sys.exit(main())
+from .app import main
+from .crash import run_guarded
+
+sys.exit(run_guarded(main))

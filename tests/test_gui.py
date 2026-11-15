@@ -81,3 +81,30 @@ def test_dialogs_construct(app):
     c, _ = cd.values()
     assert c.spl_calibrated and c.spl_offset_db == 114.0
     assert WindowDialog(WindowConfig()).value().post_ms == 300.0
+
+
+def test_open_path_after_autosave_restore(app, tmp_path):
+    """A project passed on the command line (file association) must win over the autosave."""
+    import numpy as np
+    from iem_measure.dsp.grid import GRID
+    from iem_measure.model import Trace, save_project
+    from iem_measure.ui.main_window import MainWindow
+    p = tmp_path / "x.iemproj"
+    save_project(p, [Trace(name="from-file", mag_db=np.zeros(len(GRID)))])
+    w = MainWindow(open_path=str(p))
+    _wait(app, lambda: w._open_path is None and w.traces)
+    assert [t.name for t in w.traces] == ["from-file"]
+    assert w.project_path == str(p)
+    w.dirty = False
+    w.close()
+
+
+def test_portable_marker(tmp_path, monkeypatch):
+    import sys
+    from iem_measure.ui import paths
+    monkeypatch.delenv("IEM_MEASURE_HOME", raising=False)
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "IEM_Measure.exe"))
+    assert paths._home() is None
+    (tmp_path / "portable.txt").write_text("x")
+    assert paths._home() == tmp_path / "data"

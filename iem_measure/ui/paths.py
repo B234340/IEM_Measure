@@ -1,12 +1,16 @@
 """Settings / data locations.
 
 Normally QSettings (registry on Windows, plist on macOS, ini on Linux) and the
-platform app-data folder are used.  Setting the environment variable
-``IEM_MEASURE_HOME`` redirects both into that folder (portable mode, tests).
+platform app-data folder are used.  Both are redirected into one folder when
+
+* the environment variable ``IEM_MEASURE_HOME`` is set (tests, custom setups), or
+* a packaged build finds ``portable.txt`` next to its executable
+  (portable zip) -> ``<exe folder>/data``.
 """
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 from PySide6.QtCore import QSettings, QStandardPaths
@@ -14,7 +18,13 @@ from PySide6.QtCore import QSettings, QStandardPaths
 
 def _home() -> Path | None:
     h = os.environ.get("IEM_MEASURE_HOME")
-    return Path(h) if h else None
+    if h:
+        return Path(h)
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        if (exe_dir / "portable.txt").exists():
+            return exe_dir / "data"
+    return None
 
 
 def settings() -> QSettings:
