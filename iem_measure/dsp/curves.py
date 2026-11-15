@@ -71,3 +71,22 @@ def average_db(curves: list[np.ndarray], mode: str = "db") -> np.ndarray:
 
 def apply_offset(curve: np.ndarray | None, offset: float) -> np.ndarray | None:
     return None if curve is None else curve + offset
+
+
+def smooth_linear(values: np.ndarray, fraction: int) -> np.ndarray:
+    """Fractional-octave moving average of linear values (e.g. group delay)."""
+    out = np.array(values, dtype=float, copy=True)
+    if not fraction:
+        return out
+    finite = np.isfinite(out)
+    v = np.where(finite, out, 0.0)
+    h = max(1, int(round(PPO / (2.0 * fraction))))
+    cs = np.concatenate(([0.0], np.cumsum(v)))
+    cn = np.concatenate(([0], np.cumsum(finite)))
+    i = np.arange(len(out))
+    lo = np.maximum(i - h, 0)
+    hi = np.minimum(i + h, len(out) - 1) + 1
+    with np.errstate(divide="ignore", invalid="ignore"):
+        res = (cs[hi] - cs[lo]) / (cn[hi] - cn[lo])
+    res[~finite] = np.nan
+    return res

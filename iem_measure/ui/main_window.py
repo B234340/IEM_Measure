@@ -1,0 +1,1056 @@
+"""Main window."""
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+import numpy as np
+from PySide6.QtCore import QSettings, QStandardPaths, Qt, QTimer
+from PySide6.QtGui import QAction, QActionGroup, QKeySequence
+from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox, QDoubleSpinBox,
+                               QFileDialog, QHBoxLayout, QInputDialog, QLabel, QMainWindow,
+                               QMessageBox, QPushButton, QScrollArea, QSplitter, QTabWidget,
+                               QToolBar, QVBoxLayout, QWidget)
+
+from .. import APP_NAME, __version__
+from ..audio.backend import SIM_HOSTAPI, AudioConfig, create_backend
+from ..audio.simulated import SIM_IN, SIM_OUT, SimulatedBackend
+from ..dsp.analysis import WindowConfig, find_peak, group_delay_ms, thd_ratio
+from ..dsp.curves import average_db, normalization_offset, smooth_db, smooth_linear
+from ..dsp.grid import GRID
+from ..dsp.sweep import SweepConfig
+from ..fileio import (export_csv, export_distortion_csv, export_ir_wav, export_rew_text,
+                      load_calibration, load_curve_on_grid)
+from ..measure import Calibration, MeasureRequest, reanalyze, run_measurement
+from ..model import (KIND_DERIVED, KIND_IMPORT, KIND_MEAS, KIND_TARGET, PALETTE, Trace,
+                     load_project, save_project)
+from .dialogs import AudioSettingsDialog, CalibrationDialog, LevelCheckDialog, WindowDialog
+from .measure_panel import MeasurePanel
+from .plots import CurveSpec, FreqPlot, IRPlot
+from .theme import THEMES, apply_theme
+from .trace_list import TraceList
+from .worker import Task
+
+PROJECT_EXT = ".iemproj"
+SMOOTHING = [("なし", 0), ("1/48 oct", 48), ("1/24 oct", 24), ("1/12 oct", 12),
+             ("1/6 oct", 6), ("1/3 oct", 3), ("1/1 oct", 1)]
+NORMS = [("正規化なし", "none", None), ("1 kHz = 0 dB", "freq", 1000.0), ("500 Hz = 0 dB", "freq", 500.0),
+         ("指定周波数", "freq", None), ("300–3k 平均 = 0 dB", "band", None)]
+DIST_MODES = [("THD [%]", "thd_pct"), ("THD [dB]", "thd_db"),
+              ("各次高調波 [%] (選択中)", "harm_pct"), ("基本波と高調波 [dB] (選択中)", "harm_lvl")]
+
+
+def _safe_filename(s: str) -> str:
+    return re.sub(r'[\\/:*?"<>|]+', "_", s).strip() or "trace"
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, asio_enabled: bool = False):
+        super().__init__()
+        self.settings = QSettings("IEMMeasure", "IEMMeasure")
+        self.asio_enabled = asio_enabled
+        self.theme = THEMES.get(self.settings.value("theme", "dark"), THEMES["dark"])
+        self.traces: list[Trace] = []
+        self.target_id: str | None = None
+        self.project_path: str | None = None
+        self.dirty = False
+        self._task: Task | None = None
+        self._queue: list[dict] = []
+        self._job_traces: list[Trace] = []
+        self._job = None
+        self._cancel = False
+
+        self.sim = SimulatedBackend()
+        self.real, self.real_err = create_backend()
+        self.audio = self._load_json("audio", AudioConfig)
+        if self.audio.hostapi != SIM_HOSTAPI and self.real is None:
+            self.audio.hostapi = SIM_HOSTAPI
+        if self.audio.hostapi == SIM_HOSTAPI:
+            self.audio.in_device, self.audio.out_device = SIM_IN, SIM_OUT
+        self.window_cfg = self._load_json("window", WindowConfig)
+        self.calib, self.cal_paths = self._load_calibration()
+
+        self.setWindowTitle(APP_NAME)
+        self.resize(1400, 860)
+        self.setAcceptDrops(True)
+        self._build_ui()
+        self._build_menus()
+        self.panel.set_sweep_config(self._load_json("sweep", SweepConfig))
+        self._restore_view()
+        self._update_info()
+        geo = self.settings.value("geometry")
+        if geo is not None:
+            self.restoreGeometry(geo)
+        QTimer.singleShot(0, self._restore_autosave)
+
+    # ------------------------------------------------------------------ settings
+    def _load_json(self, key, cls):
+        raw = self.settings.value(key, "")
+        try:
+            return cls.from_dict(json.loads(raw)) if raw else cls()
+        except Exception:
+            return cls()
+
+    def _load_calibration(self):
+        raw = self.settings.value("calib", "")
+        d = json.loads(raw) if raw else {}
+        c = Calibration(spl_offset_db=float(d.get("spl_offset_db", 0.0)),
+                        spl_calibrated=bool(d.get("spl_calibrated", False)))
+        paths = {"mic": d.get("mic", ""), "coupler": d.get("coupler", "")}
+        for kind in ("mic", "coupler"):
+            p = paths[kind]
+            if p and Path(p).exists():
+                try:
+                    cal = load_calibration(p)
+                    if kind == "mic":
+                        c.mic_cal, c.mic_cal_name = cal, Path(p).name
+                    else:
+                        c.coupler_cal, c.coupler_cal_name = cal, Path(p).name
+                except Exception:
+                    paths[kind] = ""
+        return c, paths
+
+    def _save_settings(self):
+        s = self.settings
+        s.setValue("audio", json.dumps(self.audio.to_dict()))
+        s.setValue("sweep", json.dumps(self.panel.sweep_config().to_dict()))
+        s.setValue("window", json.dumps(self.window_cfg.to_dict()))
+        s.setValue("calib", json.dumps({"spl_offset_db": self.calib.spl_offset_db,
+                                        "spl_calibrated": self.calib.spl_calibrated,
+                                        "mic": self.cal_paths.get("mic", ""),
+                                        "coupler": self.cal_paths.get("coupler", "")}))
+        s.setValue("view", json.dumps(self._view_state()))
+        s.setValue("theme", self.theme.name)
+        s.setValue("asio", self.asio_enabled)
+        s.setValue("geometry", self.saveGeometry())
+        s.setValue("splitter", self.splitter.saveState())
+
+    # ------------------------------------------------------------------ UI
+    def _build_ui(self):
+        tb = QToolBar("表示")
+        tb.setMovable(False)
+        self.addToolBar(tb)
+        tb.addWidget(QLabel(" スムージング "))
+        self.smooth = QComboBox()
+        for t, v in SMOOTHING:
+            self.smooth.addItem(t, v)
+        tb.addWidget(self.smooth)
+        tb.addSeparator()
+        self.norm = QComboBox()
+        for t, mode, f in NORMS:
+            self.norm.addItem(t, (mode, f))
+        tb.addWidget(self.norm)
+        self.norm_freq = QDoubleSpinBox(decimals=0, minimum=10, maximum=40000, suffix=" Hz")
+        self.norm_freq.setValue(1000)
+        self.norm_freq.setVisible(False)
+        tb.addWidget(self.norm_freq)
+        tb.addSeparator()
+        tb.addWidget(QLabel(" ターゲット "))
+        self.target_combo = QComboBox()
+        self.target_combo.setMinimumWidth(150)
+        tb.addWidget(self.target_combo)
+        self.deviation = QCheckBox("差分表示")
+        self.deviation.setToolTip("ターゲットとの差 (測定 − ターゲット) を表示")
+        tb.addWidget(self.deviation)
+        tb.addSeparator()
+        b = QPushButton("Y 自動")
+        b.setToolTip("表示中のトレースに合わせて縦軸を調整 (Ctrl+F)")
+        b.clicked.connect(self.fit_view)
+        tb.addWidget(b)
+        b = QPushButton("全体")
+        b.setToolTip("横軸を 20 Hz – 20 kHz に戻す")
+        b.clicked.connect(self.reset_x)
+        tb.addWidget(b)
+
+        self.panel = MeasurePanel()
+        scroll = QScrollArea()
+        scroll.setWidget(self.panel)
+        scroll.setWidgetResizable(True)
+        scroll.setMinimumWidth(300)
+        scroll.setFrameShape(QScrollArea.NoFrame)
+
+        self.tabs = QTabWidget()
+        self.fr_plot = FreqPlot(self.theme, "レベル [dB]")
+        self.tabs.addTab(self.fr_plot, "周波数特性")
+
+        # phase tab
+        w = QWidget()
+        v = QVBoxLayout(w)
+        v.setContentsMargins(4, 4, 4, 4)
+        row = QHBoxLayout()
+        self.phase_mode = QComboBox()
+        self.phase_mode.addItem("位相 [deg]", "phase")
+        self.phase_mode.addItem("群遅延 [ms]", "gd")
+        row.addWidget(self.phase_mode)
+        row.addStretch(1)
+        v.addLayout(row)
+        self.phase_plot = FreqPlot(self.theme, "位相 [deg]")
+        v.addWidget(self.phase_plot, 1)
+        self.tabs.addTab(w, "位相 / 群遅延")
+
+        # IR tab
+        w = QWidget()
+        v = QVBoxLayout(w)
+        v.setContentsMargins(4, 4, 4, 4)
+        row = QHBoxLayout()
+        self.ir_etc = QCheckBox("ETC (dB)")
+        row.addWidget(self.ir_etc)
+        row.addWidget(QLabel("表示範囲"))
+        self.ir_span = QComboBox()
+        for t, val in (("-2〜10 ms", (-2, 10)), ("-5〜50 ms", (-5, 50)), ("-10〜300 ms", (-10, 300)),
+                       ("-20〜1000 ms", (-20, 1000))):
+            self.ir_span.addItem(t, val)
+        self.ir_span.setCurrentIndex(1)
+        row.addWidget(self.ir_span)
+        self.ir_info = QLabel("")
+        self.ir_info.setObjectName("muted")
+        row.addWidget(self.ir_info, 1)
+        b = QPushButton("窓を変えて再解析…")
+        b.clicked.connect(lambda: self._reanalyze(self.trace_list.selected_ids()))
+        row.addWidget(b)
+        v.addLayout(row)
+        self.ir_plot = IRPlot(self.theme)
+        v.addWidget(self.ir_plot, 1)
+        self.tabs.addTab(w, "インパルス応答")
+
+        # distortion tab
+        w = QWidget()
+        v = QVBoxLayout(w)
+        v.setContentsMargins(4, 4, 4, 4)
+        row = QHBoxLayout()
+        self.dist_mode = QComboBox()
+        for t, m in DIST_MODES:
+            self.dist_mode.addItem(t, m)
+        row.addWidget(self.dist_mode)
+        note = QLabel("横軸は基本波の周波数。ノイズフロア付近の値は信頼できません (出力レベルを上げて確認)。")
+        note.setObjectName("muted")
+        row.addWidget(note, 1)
+        v.addLayout(row)
+        self.dist_plot = FreqPlot(self.theme, "THD [%]", log_y=True)
+        self.dist_plot_db = FreqPlot(self.theme, "[dB]")
+        v.addWidget(self.dist_plot, 1)
+        v.addWidget(self.dist_plot_db, 1)
+        self.dist_plot_db.hide()
+        self.tabs.addTab(w, "歪み (THD)")
+
+        self.trace_list = TraceList()
+        self.trace_list.setMinimumWidth(240)
+
+        self.splitter = QSplitter(Qt.Horizontal)
+        self.splitter.addWidget(scroll)
+        self.splitter.addWidget(self.tabs)
+        self.splitter.addWidget(self.trace_list)
+        self.splitter.setStretchFactor(1, 1)
+        self.splitter.setSizes([320, 840, 260])
+        st = self.settings.value("splitter")
+        if st is not None:
+            self.splitter.restoreState(st)
+        self.setCentralWidget(self.splitter)
+
+        self.info_label = QLabel()
+        self.info_label.setObjectName("muted")
+        self.statusBar().addPermanentWidget(self.info_label)
+
+        # signals
+        self.panel.measureRequested.connect(self.start_measurement)
+        self.panel.cancelRequested.connect(self.cancel_measurement)
+        self.panel.audioSettingsRequested.connect(self.audio_settings)
+        self.panel.levelCheckRequested.connect(self.level_check)
+        self.panel.calibrationRequested.connect(self.calibration)
+        self.trace_list.changed.connect(self._traces_edited)
+        self.trace_list.currentChanged.connect(lambda _t: self.refresh_plots(fit=False))
+        self.trace_list.actionRequested.connect(self._trace_action)
+        for wdg in (self.smooth, self.norm, self.phase_mode, self.ir_span, self.dist_mode, self.target_combo):
+            wdg.currentIndexChanged.connect(self._view_changed)
+        self.norm_freq.valueChanged.connect(self._view_changed)
+        self.deviation.toggled.connect(self._view_changed)
+        self.ir_etc.toggled.connect(self._view_changed)
+
+    def _build_menus(self):
+        mb = self.menuBar()
+
+        def act(menu, text, slot, shortcut=None, tip=None):
+            a = QAction(text, self)
+            if shortcut:
+                a.setShortcut(QKeySequence(shortcut))
+            if tip:
+                a.setStatusTip(tip)
+            a.triggered.connect(slot)
+            menu.addAction(a)
+            return a
+
+        m = mb.addMenu("ファイル(&F)")
+        act(m, "新規プロジェクト", self.new_project, "Ctrl+N")
+        act(m, "開く…", self.open_project, "Ctrl+O")
+        act(m, "保存", self.save_project, "Ctrl+S")
+        act(m, "名前を付けて保存…", self.save_project_as, "Ctrl+Shift+S")
+        m.addSeparator()
+        act(m, "周波数特性をインポート…", self.import_curves, "Ctrl+I",
+            "REW テキスト / CSV (AutoEQ, squig.link) などを読み込み")
+        act(m, "ターゲットカーブを読み込む…", self.import_target)
+        m.addSeparator()
+        act(m, "選択トレースをエクスポート…", lambda: self._export_fr(self.trace_list.selected_ids()), "Ctrl+E")
+        act(m, "グラフを画像で保存…", self.save_plot_image, "Ctrl+Shift+E")
+        m.addSeparator()
+        act(m, "終了", self.close, "Ctrl+Q")
+
+        m = mb.addMenu("測定(&M)")
+        self.act_measure = act(m, "測定開始", self.start_measurement, "F5")
+        act(m, "中止", self.cancel_measurement, "Esc")
+        m.addSeparator()
+        act(m, "レベル確認…", self.level_check, "Ctrl+L")
+        act(m, "校正…", self.calibration)
+        act(m, "オーディオデバイス設定…", self.audio_settings, "Ctrl+,")
+        act(m, "解析窓の既定値…", self.default_window)
+
+        m = mb.addMenu("トレース(&T)")
+        act(m, "名前を変更", self.trace_list.edit_current_name, "F2")
+        act(m, "平均を作成", lambda: self._trace_action("average", self.trace_list.selected_ids()), "Ctrl+M")
+        act(m, "差分を作成 (A − B)", lambda: self._trace_action("difference", self.trace_list.selected_ids()))
+        act(m, "削除", lambda: self._trace_action("delete", self.trace_list.selected_ids()), "Delete")
+        act(m, "すべて表示", lambda: self._trace_action("show_all", []))
+
+        m = mb.addMenu("表示(&V)")
+        act(m, "縦軸を自動調整", self.fit_view, "Ctrl+F")
+        act(m, "横軸をリセット", self.reset_x, "Ctrl+0")
+        m.addSeparator()
+        g = QActionGroup(self)
+        for name, label in (("dark", "ダークテーマ"), ("light", "ライトテーマ")):
+            a = QAction(label, self, checkable=True)
+            a.setChecked(self.theme.name == name)
+            a.triggered.connect(lambda _=False, n=name: self.set_theme(n))
+            g.addAction(a)
+            m.addAction(a)
+
+        m = mb.addMenu("ヘルプ(&H)")
+        act(m, "使い方", self.show_help, "F1")
+        act(m, "バージョン情報", self.show_about)
+
+    # ------------------------------------------------------------------ view state
+    def _view_state(self) -> dict:
+        return {"smoothing": self.smooth.currentData(), "norm": self.norm.currentIndex(),
+                "norm_freq": self.norm_freq.value(), "deviation": self.deviation.isChecked(),
+                "phase_mode": self.phase_mode.currentIndex(), "dist_mode": self.dist_mode.currentIndex(),
+                "ir_etc": self.ir_etc.isChecked(), "ir_span": self.ir_span.currentIndex(),
+                "target": self.target_id, "tab": self.tabs.currentIndex()}
+
+    def _restore_view(self, d: dict | None = None):
+        if d is None:
+            raw = self.settings.value("view", "")
+            d = json.loads(raw) if raw else {"smoothing": 12}
+        widgets = (self.smooth, self.norm, self.norm_freq, self.deviation, self.phase_mode,
+                   self.dist_mode, self.ir_etc, self.ir_span)
+        for w in widgets:
+            w.blockSignals(True)
+        i = self.smooth.findData(d.get("smoothing", 12))
+        self.smooth.setCurrentIndex(max(i, 0))
+        self.norm.setCurrentIndex(int(d.get("norm", 0)))
+        self.norm_freq.setValue(float(d.get("norm_freq", 1000)))
+        self.deviation.setChecked(bool(d.get("deviation", False)))
+        self.phase_mode.setCurrentIndex(int(d.get("phase_mode", 0)))
+        self.dist_mode.setCurrentIndex(int(d.get("dist_mode", 0)))
+        self.ir_etc.setChecked(bool(d.get("ir_etc", False)))
+        self.ir_span.setCurrentIndex(int(d.get("ir_span", 1)))
+        if "tab" in d:
+            self.tabs.setCurrentIndex(int(d["tab"]))
+        for w in widgets:
+            w.blockSignals(False)
+        self.norm_freq.setVisible(self.norm.currentData()[0] == "freq" and self.norm.currentData()[1] is None)
+        self.target_id = d.get("target")
+
+    def _view_changed(self, *_):
+        sender = self.sender()
+        if sender is self.target_combo:
+            self.target_id = self.target_combo.currentData()
+        mode, f = self.norm.currentData()
+        self.norm_freq.setVisible(mode == "freq" and f is None)
+        fit = sender in (self.norm, self.deviation, self.target_combo, self.dist_mode, self.phase_mode)
+        self.refresh_plots(fit=fit)
+
+    def _traces_edited(self):
+        self.dirty = True
+        self._update_target_combo()
+        self.refresh_plots(fit=False)
+        self._update_title()
+
+    # ------------------------------------------------------------------ plotting
+    def _norm_params(self):
+        mode, f = self.norm.currentData()
+        if mode == "freq" and f is None:
+            f = self.norm_freq.value()
+        return mode, f or 1000.0
+
+    def _display_curve(self, t: Trace, sm: int) -> np.ndarray:
+        y = smooth_db(t.display_mag(), sm)
+        mode, f = self._norm_params()
+        return y + normalization_offset(y, mode, f, (300.0, 3000.0), 0.0)
+
+    def _target(self) -> Trace | None:
+        return next((t for t in self.traces if t.id == self.target_id), None)
+
+    def refresh_plots(self, fit: bool = False):
+        th = self.theme
+        sm = self.smooth.currentData()
+        target = self._target()
+        tgt_curve = self._display_curve(target, sm) if target else None
+        dev = self.deviation.isChecked() and tgt_curve is not None
+
+        specs = []
+        for t in self.traces:
+            if not t.visible:
+                continue
+            y = self._display_curve(t, sm)
+            if dev:
+                y = y - tgt_curve
+            is_t = t.id == self.target_id or t.kind == KIND_TARGET
+            specs.append(CurveSpec(t.name, GRID, y, th.target if (is_t and t.id == self.target_id) else t.color,
+                                   width=2.0 if is_t else 1.6, dashed=is_t))
+        self.fr_plot.set_curves(specs)
+        unit = self.calib.unit
+        if dev:
+            self.fr_plot.set_y_label("ターゲットとの差 [dB]")
+        elif self._norm_params()[0] != "none":
+            self.fr_plot.set_y_label("相対レベル [dB]")
+        else:
+            self.fr_plot.set_y_label(f"レベル [{unit}]")
+
+        # phase / group delay
+        pspecs = []
+        gd = self.phase_mode.currentData() == "gd"
+        for t in self.traces:
+            if not t.visible or t.phase_deg is None:
+                continue
+            y = smooth_linear(group_delay_ms(t.phase_deg), max(sm, 0) or 24) if gd else t.phase_deg
+            pspecs.append(CurveSpec(t.name, GRID, y, t.color, unit="ms" if gd else "°"))
+        self.phase_plot.set_curves(pspecs)
+        self.phase_plot.set_y_label("群遅延 [ms]" if gd else "位相 [deg]")
+        if not gd:
+            self.phase_plot.setYRange(-185, 185, padding=0)
+
+        self._refresh_ir()
+        self._refresh_distortion(sm)
+        if fit:
+            self.fit_view()
+
+    def _current_trace(self) -> Trace | None:
+        cid = self.trace_list.current_id()
+        return next((t for t in self.traces if t.id == cid), None)
+
+    def _refresh_ir(self):
+        t = self._current_trace()
+        if t is None or t.ir is None or not t.fs:
+            self.ir_plot.clear_ir()
+            self.ir_info.setText("インパルス応答のあるトレースを選択してください")
+            return
+        h = t.ir.astype(np.float64)
+        N = len(h)
+        peak = int(t.meta.get("peak_index", find_peak(h)[0]))
+        a, b = self.ir_span.currentData()
+        i0 = int(a * 1e-3 * t.fs)
+        i1 = int(b * 1e-3 * t.fs)
+        idx = (peak + np.arange(i0, i1)) % N
+        tm = np.arange(i0, i1) / t.fs * 1e3
+        w = t.meta.get("window", self.window_cfg.to_dict())
+        self.ir_plot.set_ir(tm, h[idx], t.color, t.name, (-w["pre_ms"], w["post_ms"]), self.ir_etc.isChecked())
+        self.ir_info.setText(f"{t.name}  |  遅延 {t.meta.get('delay_ms', 0):.2f} ms  |  "
+                             f"窓 -{w['pre_ms']:g} / +{w['post_ms']:g} ms  |  {t.fs} Hz")
+
+    def _refresh_distortion(self, sm: int):
+        mode = self.dist_mode.currentData()
+        th = self.theme
+        use_db_plot = mode in ("thd_db", "harm_lvl")
+        self.dist_plot.setVisible(not use_db_plot)
+        self.dist_plot_db.setVisible(use_db_plot)
+
+        def sm_ratio(r):
+            with np.errstate(divide="ignore"):
+                return 10 ** (smooth_db(20 * np.log10(r), sm) / 20)
+
+        specs = []
+        if mode in ("thd_pct", "thd_db"):
+            for t in self.traces:
+                if not t.visible or not t.distortion:
+                    continue
+                thd = sm_ratio(thd_ratio(t.distortion))
+                if mode == "thd_pct":
+                    specs.append(CurveSpec(t.name, GRID, 100 * thd, t.color, unit="%"))
+                else:
+                    with np.errstate(divide="ignore"):
+                        specs.append(CurveSpec(t.name, GRID, 20 * np.log10(thd), t.color, unit="dB"))
+        else:
+            t = self._current_trace()
+            if t is not None and t.distortion:
+                cols = ["#f2615a", "#f5b13d", "#3ec27a", "#38c6d3", "#b07cf0", "#f07cc2", "#a3c43a", "#8c9cff"]
+                thd = sm_ratio(thd_ratio(t.distortion))
+                if mode == "harm_pct":
+                    specs.append(CurveSpec(f"THD", GRID, 100 * thd, th.target, width=2.0, unit="%"))
+                    for i, k in enumerate(sorted(t.distortion)):
+                        specs.append(CurveSpec(f"H{k}", GRID, 100 * sm_ratio(t.distortion[k]),
+                                               cols[i % len(cols)], width=1.3, unit="%"))
+                else:
+                    fund = smooth_db(t.display_mag(), sm)
+                    specs.append(CurveSpec("基本波", GRID, fund, t.color, width=2.0))
+                    with np.errstate(divide="ignore"):
+                        specs.append(CurveSpec("THD", GRID, fund + 20 * np.log10(thd), th.target, width=1.6,
+                                               dashed=True))
+                        for i, k in enumerate(sorted(t.distortion)):
+                            specs.append(CurveSpec(f"H{k}", GRID, fund + 20 * np.log10(sm_ratio(t.distortion[k])),
+                                                   cols[i % len(cols)], width=1.3))
+        if use_db_plot:
+            self.dist_plot_db.set_curves(specs)
+            self.dist_plot_db.set_y_label("THD [dB re 基本波]" if mode == "thd_db" else f"レベル [{self.calib.unit}]")
+        else:
+            self.dist_plot.set_curves(specs)
+            self.dist_plot.set_y_label("THD [%]" if mode == "thd_pct" else "高調波 [%]")
+
+    def fit_view(self):
+        self.fr_plot.fit_y(20, 20000)
+        if self.phase_mode.currentData() == "gd":
+            self.phase_plot.fit_y(20, 20000, pad_db=0.2)
+        if self.dist_plot.isVisible():
+            self.dist_plot.fit_y(20, 20000)
+        if self.dist_plot_db.isVisible():
+            self.dist_plot_db.fit_y(20, 20000)
+
+    def reset_x(self):
+        for p in (self.fr_plot, self.phase_plot, self.dist_plot, self.dist_plot_db):
+            p.set_x_range(20, 20000)
+        self.fit_view()
+
+    def set_theme(self, name: str):
+        self.theme = THEMES[name]
+        apply_theme(QApplication.instance(), self.theme)
+        for p in (self.fr_plot, self.phase_plot, self.ir_plot, self.dist_plot, self.dist_plot_db):
+            p.apply_theme(self.theme)
+        self.refresh_plots()
+
+    # ------------------------------------------------------------------ traces
+    def _next_color(self) -> str:
+        used = [t.color for t in self.traces]
+        for c in PALETTE:
+            if c not in used:
+                return c
+        return PALETTE[len(self.traces) % len(PALETTE)]
+
+    def add_trace(self, t: Trace, refresh: bool = True):
+        if not t.color or t.color in [x.color for x in self.traces]:
+            t.color = self._next_color()
+        self.traces.append(t)
+        self.dirty = True
+        if refresh:
+            self._sync_list()
+
+    def _sync_list(self, fit: bool = True):
+        self.trace_list.set_traces(self.traces)
+        self._update_target_combo()
+        self.refresh_plots(fit=fit)
+        self._update_title()
+
+    def _update_target_combo(self):
+        c = self.target_combo
+        c.blockSignals(True)
+        c.clear()
+        c.addItem("なし", None)
+        for t in self.traces:
+            c.addItem(t.name, t.id)
+        i = c.findData(self.target_id)
+        if i < 0:
+            self.target_id = None
+            i = 0
+        c.setCurrentIndex(i)
+        c.blockSignals(False)
+        self.deviation.setEnabled(self.target_id is not None)
+
+    def _by_ids(self, ids) -> list[Trace]:
+        s = set(ids)
+        return [t for t in self.traces if t.id in s]
+
+    def _trace_action(self, action: str, ids: list):
+        sel = self._by_ids(ids)
+        if action == "show_all":
+            for t in self.traces:
+                t.visible = True
+            return self._sync_list(fit=False)
+        if not sel:
+            return
+        if action == "rename":
+            self.trace_list.edit_current_name()
+        elif action == "color":
+            c = QColorDialog.getColor(Qt.white if not sel else sel[0].color, self, "色を選択")
+            if c.isValid():
+                for t in sel:
+                    t.color = c.name()
+                self.dirty = True
+                self._sync_list(fit=False)
+        elif action == "offset":
+            v, ok = QInputDialog.getDouble(self, "オフセット", "表示オフセット [dB] (エクスポートにも反映)",
+                                           sel[0].offset_db, -100, 100, 2)
+            if ok:
+                for t in sel:
+                    t.offset_db = v
+                self.dirty = True
+                self._sync_list(fit=False)
+        elif action == "solo":
+            for t in self.traces:
+                t.visible = t.id in ids
+            self._sync_list(fit=False)
+        elif action == "average":
+            if len(sel) < 2:
+                return self.statusBar().showMessage("平均には 2 本以上選択してください", 4000)
+            self.add_trace(self._make_average(sel))
+        elif action == "difference":
+            if len(sel) != 2:
+                return self.statusBar().showMessage("差分は 2 本選択してください", 4000)
+            a, b = sel
+            self.add_trace(Trace(name=f"{a.name} − {b.name}", mag_db=a.display_mag() - b.display_mag(),
+                                 kind=KIND_DERIVED, color="", meta={"source": f"{a.name} − {b.name}"}))
+        elif action == "set_target":
+            self.target_id = sel[0].id
+            self._update_target_combo()
+            self.refresh_plots(fit=True)
+        elif action == "duplicate":
+            for t in sel:
+                self.add_trace(Trace(name=t.name + " (コピー)", mag_db=t.mag_db.copy(), kind=t.kind,
+                                     phase_deg=None if t.phase_deg is None else t.phase_deg.copy(),
+                                     distortion={k: v.copy() for k, v in t.distortion.items()},
+                                     color="", offset_db=t.offset_db, ir=t.ir, fs=t.fs,
+                                     cal_db=t.cal_db, meta=dict(t.meta)), refresh=False)
+            self._sync_list()
+        elif action == "delete":
+            meas = [t for t in sel if t.kind == KIND_MEAS]
+            if meas:
+                r = QMessageBox.question(self, "削除", f"{len(sel)} 本のトレースを削除しますか？\n"
+                                         "(測定データは元に戻せません)")
+                if r != QMessageBox.Yes:
+                    return
+            self.traces = [t for t in self.traces if t.id not in set(ids)]
+            self.dirty = True
+            self._sync_list(fit=False)
+        elif action == "export_fr":
+            self._export_fr(ids)
+        elif action == "export_thd":
+            self._export_thd(sel[0])
+        elif action == "export_ir":
+            self._export_ir(sel[0])
+        elif action == "reanalyze":
+            self._reanalyze(ids)
+
+    def _make_average(self, sel: list[Trace], name: str | None = None) -> Trace:
+        mag = average_db([t.display_mag() for t in sel], "db")
+        dist = {}
+        ks = set.intersection(*[set(t.distortion) for t in sel]) if all(t.distortion for t in sel) else set()
+        for k in ks:
+            dist[k] = np.mean([t.distortion[k] for t in sel], axis=0)
+        chans = {t.channel for t in sel}
+        return Trace(name=name or f"平均 ({len(sel)}): {sel[0].name}…", mag_db=mag, kind=KIND_DERIVED,
+                     distortion=dist, color="",
+                     meta={"source": ", ".join(t.name for t in sel),
+                           "channel": chans.pop() if len(chans) == 1 else ""})
+
+    def _reanalyze(self, ids):
+        sel = [t for t in self._by_ids(ids) if t.ir is not None]
+        if not sel:
+            return QMessageBox.information(self, "再解析", "インパルス応答を持つ測定トレースを選択してください。")
+        w0 = WindowConfig.from_dict(sel[0].meta.get("window", self.window_cfg.to_dict()))
+        dlg = WindowDialog(w0, self)
+        if dlg.exec():
+            w = dlg.value()
+            for t in sel:
+                reanalyze(t, w)
+            self.dirty = True
+            self._sync_list(fit=False)
+
+    def default_window(self):
+        dlg = WindowDialog(self.window_cfg, self)
+        if dlg.exec():
+            self.window_cfg = dlg.value()
+            self._save_settings()
+
+    # ------------------------------------------------------------------ measurement
+    def _backend(self):
+        return self.sim if self.audio.hostapi == SIM_HOSTAPI or self.real is None else self.real
+
+    def start_measurement(self):
+        if self._task is not None:
+            return
+        job = self.panel.job()
+        sweep = self.panel.sweep_config()
+        if sweep.f2 <= sweep.f1 * 2:
+            return QMessageBox.warning(self, "測定", "スイープ範囲が狭すぎます。")
+        self._save_settings()
+        self._job = job
+        self._job_traces = []
+        self._cancel = False
+        self._queue = []
+        for seat in range(1, job.seatings + 1):
+            for ch in job.channels:
+                nm = f"{job.name} {ch}" + (f" #{seat}" if job.seatings > 1 else "")
+                self._queue.append({"seat": seat, "channel": ch, "name": nm, "sweep": sweep})
+        self.panel.warn.setText("")
+        self._run_next()
+
+    def _run_next(self):
+        if self._cancel or not self._queue:
+            return self._finish_job()
+        step = self._queue[0]
+        prev_seat = self._job_traces[-1].meta.get("seat") if self._job_traces else 1
+        if step["seat"] != prev_seat:
+            r = QMessageBox.information(
+                self, "装着し直し",
+                f"IEM を装着し直してください。\n\n次: {step['seat']} / {self._job.seatings} 回目",
+                QMessageBox.Ok | QMessageBox.Cancel)
+            if r != QMessageBox.Ok:
+                self._cancel = True
+                return self._finish_job()
+        self._queue.pop(0)
+        req = MeasureRequest(audio=self.audio, sweep=step["sweep"], window=self.window_cfg,
+                             calib=self.calib, channel=step["channel"], name=step["name"])
+        total = self._job.seatings * len(self._job.channels)
+        n = total - len(self._queue)
+        self.panel.set_busy(True, f"測定中… {step['name']}  ({n}/{total})")
+        self.act_measure.setEnabled(False)
+        self._step = step
+        self._task = Task(run_measurement, self._measure_done, self._measure_failed,
+                          self._backend(), req, parent=self)
+
+    def _measure_done(self, res):
+        self._task = None
+        if self._cancel:
+            return self._finish_job()
+        t = res.trace
+        t.meta["seat"] = self._step["seat"]
+        if self._job.seatings > 1:
+            t.visible = True
+        self.add_trace(t)
+        self._job_traces.append(t)
+        self._autosave()
+        if res.warnings:
+            self.panel.warn.setText("\n".join(dict.fromkeys(res.warnings)))
+        self.statusBar().showMessage(
+            f"{t.name}: 入力ピーク {res.peak_dbfs:.1f} dBFS, 遅延 {t.meta['delay_ms']:.2f} ms", 8000)
+        if any("クリップ" in w for w in res.warnings):
+            self._cancel = True
+            QMessageBox.warning(self, "測定", "\n".join(res.warnings))
+        self._run_next()
+
+    def _measure_failed(self, msg: str):
+        self._task = None
+        self._cancel = True
+        self._finish_job()
+        QMessageBox.critical(self, "測定エラー", f"測定に失敗しました。\n\n{msg}\n\n"
+                             "デバイス設定 (ドライバ、チャンネル、サンプリング周波数) を確認してください。")
+
+    def _finish_job(self):
+        self.panel.set_busy(False, "中止しました" if self._cancel else "完了")
+        self.act_measure.setEnabled(True)
+        job, traces = self._job, self._job_traces
+        if job and job.seatings > 1 and job.auto_average and not self._cancel:
+            for ch in job.channels:
+                sel = [t for t in traces if t.channel == ch]
+                if len(sel) >= 2:
+                    for t in sel:
+                        t.visible = False
+                    self.add_trace(self._make_average(sel, f"{job.name} {ch} 平均 ({len(sel)})"), refresh=False)
+            self._sync_list()
+            self._autosave()
+        self._queue = []
+        self._job = None
+
+    def cancel_measurement(self):
+        if self._task is None and not self._queue:
+            return
+        self._cancel = True
+        self._queue = []
+        self._backend().abort()
+        self.panel.status.setText("中止しています…")
+
+    # ------------------------------------------------------------------ dialogs
+    def _backends_by_api(self) -> dict:
+        d = {}
+        if self.real is not None:
+            for api in self.real.hostapis():
+                d[api] = self.real
+        d[SIM_HOSTAPI] = self.sim
+        return d
+
+    def audio_settings(self):
+        dlg = AudioSettingsDialog(self._backends_by_api(), self.audio, self.asio_enabled, self.real_err, self)
+        if dlg.exec():
+            self.audio = dlg.result_config()
+            if dlg.asio.isChecked() != self.asio_enabled:
+                self.asio_enabled = dlg.asio.isChecked()
+                QMessageBox.information(self, "ASIO", "ASIO の設定はアプリの再起動後に反映されます。")
+            self._save_settings()
+            self._update_info()
+
+    def level_check(self):
+        dlg = LevelCheckDialog(self._backend(), self.audio, self.panel.level.value(), self)
+        dlg.exec()
+
+    def calibration(self):
+        dlg = CalibrationDialog(self._backend(), self.audio, self.calib, self.cal_paths, self)
+        if dlg.exec():
+            self.calib, self.cal_paths = dlg.values()
+            self._save_settings()
+            self._update_info()
+            self.refresh_plots()
+
+    def _update_info(self):
+        a = self.audio
+        sim = a.hostapi == SIM_HOSTAPI
+        ref = f", 基準 ch{a.ref_channel}" if a.ref_enabled else ""
+        self.panel.dev_label.setText(
+            f"{a.hostapi}\n入力: {a.in_device or '(既定)'}  ch{a.mic_channel}{ref}\n"
+            f"出力: {a.out_device or '(既定)'}  L=ch{a.out_left} R=ch{a.out_right}\n{a.samplerate} Hz"
+            + ("  排他" if a.exclusive else ""))
+        cal = [f"表示単位: {self.calib.unit}"]
+        if self.calib.spl_calibrated:
+            cal[0] += f" (オフセット {self.calib.spl_offset_db:+.2f} dB)"
+        cal.append(f"マイク校正: {self.calib.mic_cal_name or 'なし'}")
+        if self.calib.coupler_cal_name:
+            cal.append(f"カップラー補正: {self.calib.coupler_cal_name}")
+        self.panel.cal_label.setText("\n".join(cal))
+        self.info_label.setText(("デモ (シミュレーション)  |  " if sim else "") +
+                                f"{a.samplerate / 1000:g} kHz  |  {self.calib.unit}")
+
+    # ------------------------------------------------------------------ files
+    def _update_title(self):
+        name = Path(self.project_path).name if self.project_path else "無題"
+        self.setWindowTitle(f"{'*' if self.dirty else ''}{name} — {APP_NAME}")
+
+    def _autosave_path(self) -> Path:
+        d = Path(QStandardPaths.writableLocation(QStandardPaths.AppDataLocation))
+        d.mkdir(parents=True, exist_ok=True)
+        return d / ("autosave" + PROJECT_EXT)
+
+    def _autosave(self):
+        try:
+            save_project(self._autosave_path(), self.traces,
+                         {**self._view_state(), "project_path": self.project_path, "dirty": self.dirty})
+        except Exception as e:
+            self.statusBar().showMessage(f"自動保存に失敗: {e}", 5000)
+
+    def _restore_autosave(self):
+        p = self._autosave_path()
+        if not p.exists():
+            return self._sync_list()
+        try:
+            traces, view = load_project(p)
+        except Exception:
+            return self._sync_list()
+        self.traces = traces
+        self.project_path = view.get("project_path")
+        self._restore_view(view)
+        self._sync_list()
+        self.dirty = bool(view.get("dirty", False))
+        self._update_title()
+
+    def _confirm_discard(self) -> bool:
+        if not self.dirty or not self.traces:
+            return True
+        r = QMessageBox.question(self, APP_NAME, "変更を保存しますか？",
+                                 QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel)
+        if r == QMessageBox.Save:
+            return self.save_project()
+        return r == QMessageBox.Discard
+
+    def new_project(self):
+        if not self._confirm_discard():
+            return
+        self.traces, self.target_id, self.project_path, self.dirty = [], None, None, False
+        self._sync_list()
+        self._autosave()
+
+    def open_project(self, path: str | None = None):
+        if not self._confirm_discard():
+            return
+        if not path:
+            path, _ = QFileDialog.getOpenFileName(self, "プロジェクトを開く", self._last_dir(),
+                                                  f"IEM Measure プロジェクト (*{PROJECT_EXT})")
+            if not path:
+                return
+        try:
+            traces, view = load_project(path)
+        except Exception as e:
+            return QMessageBox.critical(self, "開く", f"開けませんでした:\n{e}")
+        self.traces, self.project_path, self.dirty = traces, path, False
+        self._restore_view(view)
+        self._remember_dir(path)
+        self._sync_list()
+        self._autosave()
+
+    def save_project(self) -> bool:
+        if not self.project_path:
+            return self.save_project_as()
+        try:
+            save_project(self.project_path, self.traces, self._view_state())
+        except Exception as e:
+            QMessageBox.critical(self, "保存", f"保存できませんでした:\n{e}")
+            return False
+        self.dirty = False
+        self._update_title()
+        self._autosave()
+        self.statusBar().showMessage(f"保存しました: {self.project_path}", 4000)
+        return True
+
+    def save_project_as(self) -> bool:
+        path, _ = QFileDialog.getSaveFileName(self, "名前を付けて保存", self._last_dir(),
+                                              f"IEM Measure プロジェクト (*{PROJECT_EXT})")
+        if not path:
+            return False
+        if not path.endswith(PROJECT_EXT):
+            path += PROJECT_EXT
+        self.project_path = path
+        self._remember_dir(path)
+        return self.save_project()
+
+    def _last_dir(self) -> str:
+        return self.settings.value("last_dir", str(Path.home()))
+
+    def _remember_dir(self, path: str):
+        self.settings.setValue("last_dir", str(Path(path).parent))
+
+    def import_curves(self, paths: list[str] | None = None, as_target: bool = False):
+        if not paths:
+            paths, _ = QFileDialog.getOpenFileNames(self, "周波数特性をインポート", self._last_dir(),
+                                                    "周波数特性 (*.txt *.csv *.frd *.dat);;すべて (*)")
+        errors = []
+        last = None
+        for p in paths:
+            try:
+                mag, phase = load_curve_on_grid(p)
+            except Exception as e:
+                errors.append(f"{Path(p).name}: {e}")
+                continue
+            last = Trace(name=Path(p).stem, mag_db=mag, phase_deg=phase,
+                         kind=KIND_TARGET if as_target else KIND_IMPORT, color="",
+                         meta={"source": str(p)})
+            self.add_trace(last, refresh=False)
+            self._remember_dir(p)
+        if as_target and last is not None:
+            self.target_id = last.id
+        self._sync_list()
+        if errors:
+            QMessageBox.warning(self, "インポート", "\n".join(errors))
+
+    def import_target(self):
+        path, _ = QFileDialog.getOpenFileName(self, "ターゲットカーブを読み込む", self._last_dir(),
+                                              "周波数特性 (*.txt *.csv *.frd *.dat);;すべて (*)")
+        if path:
+            self.import_curves([path], as_target=True)
+
+    def _export_fr(self, ids):
+        sel = self._by_ids(ids)
+        if not sel:
+            return QMessageBox.information(self, "エクスポート", "トレースを選択してください。")
+        sm = self.smooth.currentData()
+        filters = "REW テキスト (*.txt);;CSV - AutoEQ / squig.link (*.csv)"
+        if len(sel) == 1:
+            path, flt = QFileDialog.getSaveFileName(
+                self, "周波数特性をエクスポート", str(Path(self._last_dir()) / _safe_filename(sel[0].name)),
+                filters)
+            if not path:
+                return
+            targets = [(sel[0], path)]
+        else:
+            d = QFileDialog.getExistingDirectory(self, "保存先フォルダ", self._last_dir())
+            if not d:
+                return
+            fmt, ok = QInputDialog.getItem(self, "形式", "ファイル形式", ["REW テキスト (.txt)", "CSV (.csv)"], 0, False)
+            if not ok:
+                return
+            ext = ".csv" if fmt.startswith("CSV") else ".txt"
+            targets = [(t, str(Path(d) / (_safe_filename(t.name) + ext))) for t in sel]
+        for t, path in targets:
+            if not Path(path).suffix:
+                path += ".csv" if "csv" in (flt if len(sel) == 1 else "").lower() else ".txt"
+            if path.lower().endswith(".csv"):
+                export_csv(path, t.display_mag(), sm)
+            else:
+                export_rew_text(path, t.name, t.display_mag(), t.phase_deg, sm,
+                                note=f"{t.meta.get('unit', '')} {t.meta.get('date', '')}".strip())
+            self._remember_dir(path)
+        self.statusBar().showMessage(f"{len(targets)} 件エクスポートしました (スムージング: {self.smooth.currentText()})", 5000)
+
+    def _export_thd(self, t: Trace):
+        if not t.distortion:
+            return QMessageBox.information(self, "エクスポート", "このトレースには歪みデータがありません。")
+        path, _ = QFileDialog.getSaveFileName(self, "歪みをエクスポート",
+                                              str(Path(self._last_dir()) / (_safe_filename(t.name) + "_THD.csv")),
+                                              "CSV (*.csv)")
+        if path:
+            export_distortion_csv(path, t.distortion, thd_ratio(t.distortion))
+
+    def _export_ir(self, t: Trace):
+        if t.ir is None:
+            return QMessageBox.information(self, "エクスポート", "このトレースにはインパルス応答がありません。")
+        path, _ = QFileDialog.getSaveFileName(self, "インパルス応答を保存",
+                                              str(Path(self._last_dir()) / (_safe_filename(t.name) + "_IR.wav")),
+                                              "WAV (*.wav)")
+        if path:
+            export_ir_wav(path, t.ir.astype(np.float64), t.fs, int(t.meta.get("peak_index", 0)))
+
+    def save_plot_image(self):
+        w = self.tabs.currentWidget()
+        path, _ = QFileDialog.getSaveFileName(self, "グラフを画像で保存", str(Path(self._last_dir()) / "graph.png"),
+                                              "PNG (*.png)")
+        if path:
+            w.grab().save(path)
+
+    # ------------------------------------------------------------------ drag & drop
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasUrls():
+            e.acceptProposedAction()
+
+    def dropEvent(self, e):
+        paths = [u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()]
+        projects = [p for p in paths if p.endswith(PROJECT_EXT)]
+        curves = [p for p in paths if not p.endswith(PROJECT_EXT)]
+        if projects:
+            self.open_project(projects[0])
+        if curves:
+            self.import_curves(curves)
+
+    # ------------------------------------------------------------------ help
+    def show_help(self):
+        QMessageBox.information(self, "使い方", HELP_TEXT)
+
+    def show_about(self):
+        QMessageBox.about(self, "バージョン情報",
+                          f"<b>{APP_NAME}</b> {__version__}<br>IEM 周波数特性・歪み測定ソフト<br><br>"
+                          "同期スイープ (Novak) によるインパルス応答測定。")
+
+    def closeEvent(self, e):
+        if self._task is not None:
+            self.cancel_measurement()
+        if not self._confirm_discard():
+            e.ignore()
+            return
+        self._save_settings()
+        self._autosave()
+        e.accept()
+
+
+HELP_TEXT = """基本の流れ
+
+1. デバイス設定: ドライバ (Windows は WASAPI / ASIO 推奨)、マイク入力 ch、L/R の出力 ch を選びます。
+2. レベル確認: ピンクノイズを出しながら入力ゲインを調整します (ピーク -12〜-6 dBFS 目安)。
+3. 校正 (任意): マイク校正ファイル、カップラー補正、94 dB 校正器による SPL 校正。
+4. 測定開始 (F5): L → R を続けて測定できます。装着回数を 2 以上にすると、
+   装着し直しながら測定し、最後に平均を自動作成します。
+
+表示
+・スムージング / 正規化 / ターゲット差分はツールバーで切替。
+・マウスホイールで拡大、ドラッグで移動、右上の「Y 自動」で縦軸を合わせます。
+・グラフ上にカーソルを置くと各トレースの値が表示されます。
+
+トレース
+・ダブルクリックで名前変更、チェックで表示切替、ドラッグで並べ替え。
+・右クリック: 平均 / 差分 (L−R のマッチング確認など) / ターゲット設定 / エクスポート。
+・ファイルをウィンドウへドロップするとインポートできます (REW の txt, CSV など)。
+
+ファイル
+・プロジェクト (.iemproj) にインパルス応答を含む全データを保存します。
+・エクスポート: REW テキスト (.txt)、AutoEQ / squig.link 形式 CSV、IR (WAV)。
+"""
