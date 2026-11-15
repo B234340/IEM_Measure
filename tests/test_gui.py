@@ -9,12 +9,8 @@ pytest.importorskip("PySide6")
 
 @pytest.fixture()
 def app(tmp_path, monkeypatch):
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
-    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
-    from PySide6.QtCore import QSettings
+    monkeypatch.setenv("IEM_MEASURE_HOME", str(tmp_path / "home"))
     from PySide6.QtWidgets import QApplication
-    QSettings.setPath(QSettings.NativeFormat, QSettings.UserScope, str(tmp_path / "cfg"))
-    QSettings.setPath(QSettings.IniFormat, QSettings.UserScope, str(tmp_path / "cfg"))
     a = QApplication.instance() or QApplication([])
     yield a
 
