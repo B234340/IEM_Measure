@@ -31,7 +31,7 @@ def test_read_formats(tmp_path):
     cal.write_text('"Sens Factor =-1.23dB, SERNO: 7000000"\n10.0\t-1.0\n1000\t0.0\n20000\t2.0\n')
     c = load_calibration(cal)
     assert abs(value_at(c, 1000)) < 0.02
-    assert abs(c[0] + 1.0) < 1e-3 and abs(c[-1] - 2.0) < 1e-3  # held beyond range
+    assert abs(c[0] + 1.0) < 0.01 and abs(c[-1] - 2.0) < 0.01  # held beyond range (grid != file points)
     eu = tmp_path / "eu.csv"
     eu.write_text("Hz;dB\n100,5;1,25\n1000;2,5\n")
     f, m, _ = read_curve_text(eu)
