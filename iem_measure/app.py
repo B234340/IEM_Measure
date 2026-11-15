@@ -17,25 +17,68 @@ def main(argv: list[str] | None = None) -> int:
     if asio and sys.platform == "win32":
         os.environ["SD_ENABLE_ASIO"] = "1"
 
-    from . import APP_NAME
+    from PySide6.QtGui import QIcon
+
+    from . import APP_NAME, __version__
     from .ui.main_window import MainWindow
     from .ui.theme import THEMES, apply_theme, default_font
 
+    if sys.platform == "win32":
+        # Own taskbar group + icon instead of python/pythonw's.
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("IEMMeasure.IEMMeasure")
+        except Exception:
+            pass
+
     app = QApplication(argv)
+    from .crash import install_excepthook
+    install_excepthook()
     app.setApplicationName(APP_NAME)
+    app.setApplicationVersion(__version__)
     app.setOrganizationName("IEMMeasure")
+    _install_qt_translations(app)
+    icon = resource_path("icon.png")
+    if icon.exists():
+        app.setWindowIcon(QIcon(str(icon)))
     f = default_font()
     if f is not None:
         app.setFont(f)
     apply_theme(app, THEMES.get(settings.value("theme", "dark"), THEMES["dark"]))
-    w = MainWindow(asio_enabled=asio)
+    selftest = "--selftest" in argv
+    open_path = next((a for a in argv[1:] if a.lower().endswith(".iemproj")), None)
+    w = MainWindow(asio_enabled=asio, open_path=None if selftest else open_path)
     w.show()
-    if "--selftest" in argv:
+    if selftest:
         return _selftest(app, w)
-    for a in argv[1:]:
-        if a.endswith(".iemproj"):
-            w.open_project(a)
     return app.exec()
+
+
+def _install_qt_translations(app) -> None:
+    """Japanese labels for Qt's standard buttons/dialogs (OK, キャンセル, ...)."""
+    from pathlib import Path
+
+    from PySide6.QtCore import QLibraryInfo, QLocale, QTranslator
+
+    dirs = [QLibraryInfo.path(QLibraryInfo.TranslationsPath)]
+    try:
+        import PySide6
+        dirs.append(str(Path(PySide6.__file__).parent / "translations"))
+    except Exception:
+        pass
+    app._translators = []
+    for d in dirs:
+        tr = QTranslator(app)
+        if tr.load(QLocale(QLocale.Japanese), "qtbase", "_", d):
+            app.installTranslator(tr)
+            app._translators.append(tr)
+            return
+
+
+def resource_path(name: str):
+    """Path of a bundled resource (works from source and PyInstaller builds)."""
+    from pathlib import Path
+    return Path(__file__).resolve().parent / "resources" / name
 
 
 def _selftest(app, w) -> int:

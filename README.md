@@ -19,15 +19,49 @@ Windows をメインに、macOS / Linux でも動作します（Python + Qt）�
 
 ## 起動方法
 
-### Windows
+### Windows（インストーラ）
+
+`IEM_Measure-<バージョン>-setup.exe` を実行します。Python は不要です。
+
+- 既定では **ユーザー単位** でインストールします（管理者権限不要。インストール時に「すべてのユーザー」も選べます）。
+- スタートメニューに登録し、`.iemproj` ファイルをダブルクリックで開けるよう関連付けます（インストール時に選択可）。
+- アンインストールは「設定 → アプリ」から行えます。設定と自動保存データ（レジストリ `HKCU\Software\IEMMeasure`、`%APPDATA%`）は残ります。
+- 新しいバージョンは上書きインストールで更新できます。
+
+### Windows（ポータブル版）
+
+`IEM_Measure-<バージョン>-win64-portable.zip` を展開し、`IEM_Measure\IEM_Measure.exe` を実行します。
+同じフォルダに `portable.txt` があるため、設定と自動保存データは `IEM_Measure\data\` に保存されます
+（レジストリは使いません。USB メモリでの持ち運び向け）。
+
+### Windows（ソースから実行）
 
 1. Python 3.10 以降をインストールします（<https://www.python.org/downloads/>）。
 2. このフォルダを **Windows 側のフォルダ**（例: `C:\Tools\IEM_Measure`）にコピーします。
    WSL 上（`\\wsl.localhost\...`）のままでも動きますが、初回のセットアップが遅くなります。
 3. `run_windows.bat` をダブルクリックします。初回は `.venv` を作って必要なパッケージをインストールします（数分）。
 
-単体の exe を作る場合は `build_windows.bat` を実行します。`dist\IEM_Measure\IEM_Measure.exe` ができるので、
-`dist\IEM_Measure` フォルダごと配布・移動できます（Python のない PC でも動作）。
+### インストーラの作成
+
+Windows 側にコピーしたフォルダで `build_windows.bat` を実行すると、`dist\` に次のものができます。
+
+| ファイル | 内容 |
+|---|---|
+| `IEM_Measure-<ver>-setup.exe` | インストーラ（約 55 MB） |
+| `IEM_Measure-<ver>-win64-portable.zip` | ポータブル版（約 80 MB） |
+| `IEM_Measure\` | アプリ本体のフォルダ |
+
+インストーラの作成には Inno Setup 6 が必要です（無い場合はインストーラだけ作らずに終了します）。
+
+```bat
+winget install --id JRSoftware.InnoSetup -e --scope user
+```
+
+ビルドの途中で、作った exe を使ったシミュレーション測定（`--selftest`）を自動で実行し、失敗したら中断します。
+バージョン番号は `iem_measure/__init__.py` の `__version__` から取得します。
+関連ファイル: `packaging/windows/`（`build.py`、`iem_measure.spec`、`installer.iss`、`icon.ico`）、アイコンの生成は `packaging/make_icon.py`。
+
+エラーで起動できなかった場合は、データフォルダ（ポータブル版は `data\`）の `crash.log` に詳細が記録されます。
 
 ### macOS / Linux
 
