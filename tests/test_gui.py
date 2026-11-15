@@ -1,0 +1,87 @@
+"""GUI smoke test in simulation mode (runs headless with QT_QPA_PLATFORM=offscreen)."""
+import os
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+pytest.importorskip("PySide6")
+
+
+@pytest.fixture()
+def app(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    from PySide6.QtCore import QSettings
+    from PySide6.QtWidgets import QApplication
+    QSettings.setPath(QSettings.NativeFormat, QSettings.UserScope, str(tmp_path / "cfg"))
+    QSettings.setPath(QSettings.IniFormat, QSettings.UserScope, str(tmp_path / "cfg"))
+    a = QApplication.instance() or QApplication([])
+    yield a
+
+
+def _wait(app, cond, timeout=60.0):
+    import time
+    t0 = time.time()
+    while not cond():
+        app.processEvents()
+        time.sleep(0.01)
+        assert time.time() - t0 < timeout, "timeout"
+
+
+def test_measure_reseat_average_save(app, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+    monkeypatch.setattr(QMessageBox, "information", staticmethod(lambda *a, **k: QMessageBox.Ok))
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(lambda *a, **k: QMessageBox.Yes))
+    from iem_measure.ui.main_window import MainWindow
+    w = MainWindow()
+    w.show()
+    _wait(app, lambda: w.trace_list.list is not None)
+    w.panel.seatings.setValue(2)
+    w.panel.length.setCurrentIndex(0)
+    w.start_measurement()
+    _wait(app, lambda: w._task is None and not w._queue and w._job is None)
+    names = [t.name for t in w.traces]
+    assert names[-2:] == ["IEM L 平均 (2)", "IEM R 平均 (2)"]
+    assert len(w.traces) == 6
+    # every view mode renders without error
+    for i in range(w.smooth.count()):
+        w.smooth.setCurrentIndex(i)
+    for i in range(w.norm.count()):
+        w.norm.setCurrentIndex(i)
+    for i in range(w.dist_mode.count()):
+        w.dist_mode.setCurrentIndex(i)
+    w.phase_mode.setCurrentIndex(1)
+    w.ir_etc.setChecked(True)
+    w._trace_action("set_target", [w.traces[-1].id])
+    w.deviation.setChecked(True)
+    w._trace_action("difference", [w.traces[-2].id, w.traces[-1].id])
+    assert w.traces[-1].name.endswith("R 平均 (2)")
+    w._trace_action("delete", [w.traces[0].id])
+    assert len(w.traces) == 6
+    w.project_path = str(tmp_path / "t.iemproj")
+    assert w.save_project()
+    w.dirty = False
+    w.close()
+
+
+def test_dialogs_construct(app):
+    from iem_measure.audio.backend import AudioConfig
+    from iem_measure.audio.simulated import SimulatedBackend
+    from iem_measure.measure import Calibration
+    from iem_measure.ui.dialogs import (AudioSettingsDialog, CalibrationDialog, LevelCheckDialog,
+                                        WindowDialog)
+    from iem_measure.dsp.analysis import WindowConfig
+    sim = SimulatedBackend()
+    cfg = AudioConfig()
+    d = AudioSettingsDialog({"シミュレーション (デモ)": sim}, cfg, False, "")
+    assert d.result_config().in_device
+    lc = LevelCheckDialog(sim, cfg, -12)
+    lc._start()
+    lc._poll()
+    assert lc.meters[0][1].text().startswith("ピーク")
+    lc._stop()
+    cd = CalibrationDialog(sim, cfg, Calibration(), {})
+    cd._cal_done((114.0, -20.0))
+    c, _ = cd.values()
+    assert c.spl_calibrated and c.spl_offset_db == 114.0
+    assert WindowDialog(WindowConfig()).value().post_ms == 300.0
