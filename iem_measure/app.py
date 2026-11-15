@@ -7,11 +7,12 @@ import sys
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv if argv is None else argv)
-    from PySide6.QtCore import QSettings
     from PySide6.QtWidgets import QApplication
 
+    from .ui.paths import settings as app_settings
+
     # ASIO must be selected before sounddevice/PortAudio is loaded.
-    settings = QSettings("IEMMeasure", "IEMMeasure")
+    settings = app_settings()
     asio = str(settings.value("asio", "false")).lower() in ("true", "1")
     if asio and sys.platform == "win32":
         os.environ["SD_ENABLE_ASIO"] = "1"

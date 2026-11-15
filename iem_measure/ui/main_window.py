@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QSettings, QStandardPaths, Qt, QTimer
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QAction, QActionGroup, QKeySequence
 from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox, QDoubleSpinBox,
                                QFileDialog, QHBoxLayout, QInputDialog, QLabel, QMainWindow,
@@ -27,6 +27,7 @@ from ..model import (KIND_DERIVED, KIND_IMPORT, KIND_MEAS, KIND_TARGET, PALETTE,
                      load_project, save_project)
 from .dialogs import AudioSettingsDialog, CalibrationDialog, LevelCheckDialog, WindowDialog
 from .measure_panel import MeasurePanel
+from .paths import data_dir, settings as app_settings
 from .plots import CurveSpec, FreqPlot, IRPlot
 from .theme import THEMES, apply_theme
 from .trace_list import TraceList
@@ -48,7 +49,7 @@ def _safe_filename(s: str) -> str:
 class MainWindow(QMainWindow):
     def __init__(self, asio_enabled: bool = False):
         super().__init__()
-        self.settings = QSettings("IEMMeasure", "IEMMeasure")
+        self.settings = app_settings()
         self.asio_enabled = asio_enabled
         self.theme = THEMES.get(self.settings.value("theme", "dark"), THEMES["dark"])
         self.traces: list[Trace] = []
@@ -820,9 +821,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"{'*' if self.dirty else ''}{name} — {APP_NAME}")
 
     def _autosave_path(self) -> Path:
-        d = Path(QStandardPaths.writableLocation(QStandardPaths.AppDataLocation))
-        d.mkdir(parents=True, exist_ok=True)
-        return d / ("autosave" + PROJECT_EXT)
+        return data_dir() / ("autosave" + PROJECT_EXT)
 
     def _autosave(self):
         try:
