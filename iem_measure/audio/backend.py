@@ -155,25 +155,65 @@ class SoundDeviceBackend:
             return (s, s)
         return None
 
+    def supported_rates(self, cfg: AudioConfig, rates: list[int]) -> list[int]:
+        """Sample rates both selected devices accept (no stream is opened)."""
+        try:
+            in_dev, out_dev = self._resolve(cfg)
+        except Exception:
+            return []
+        extra = self._extra(cfg)
+        ok = []
+        for r in rates:
+            try:
+                self.sd.check_input_settings(device=in_dev, channels=1, samplerate=r, dtype="float32",
+                                             extra_settings=extra[0] if extra else None)
+                self.sd.check_output_settings(device=out_dev, channels=1, samplerate=r, dtype="float32",
+                                              extra_settings=extra[1] if extra else None)
+                ok.append(r)
+            except Exception:
+                pass
+        return ok
+
+    def _friendly(self, e: Exception, cfg: AudioConfig) -> Exception:
+        msg = str(e)
+        if "-9997" in msg or "Invalid sample rate" in msg:
+            hint = (f"{cfg.samplerate} Hz はこのデバイスで使えません。")
+            if "WASAPI" in cfg.hostapi and not cfg.exclusive:
+                hint += ("WASAPI 共有モードでは Windows のサウンド設定 (デバイスのプロパティ → 詳細) "
+                         "と同じサンプリング周波数のみ使用できます。周波数を合わせるか、排他モードを有効にしてください。")
+            return RuntimeError(hint + f"\n({msg})")
+        if "-9998" in msg or "Invalid number of channels" in msg:
+            return RuntimeError(f"指定したチャンネル番号がデバイスのチャンネル数を超えています。\n({msg})")
+        if "-9985" in msg or "Device unavailable" in msg:
+            return RuntimeError("デバイスが使用中か利用できません (排他モードで他アプリが使用中など)。\n"
+                                f"({msg})")
+        return e
+
     # -- measurement -------------------------------------------------------
     def playrec(self, signal: np.ndarray, cfg: AudioConfig, out_channel: int,
                 in_channels: list[int]) -> np.ndarray:
         sd = self.sd
         in_dev, out_dev = self._resolve(cfg)
         data = np.ascontiguousarray(signal, dtype=np.float32)[:, None]
-        with self._lock:
-            rec = sd.playrec(data, samplerate=cfg.samplerate, device=(in_dev, out_dev),
-                             input_mapping=list(in_channels), output_mapping=[out_channel],
-                             dtype="float32", extra_settings=self._extra(cfg), blocking=True)
+        try:
+            with self._lock:
+                rec = sd.playrec(data, samplerate=cfg.samplerate, device=(in_dev, out_dev),
+                                 input_mapping=list(in_channels), output_mapping=[out_channel],
+                                 dtype="float32", extra_settings=self._extra(cfg), blocking=True)
+        except Exception as e:
+            raise self._friendly(e, cfg) from e
         return np.asarray(rec, dtype=np.float64)
 
     def record(self, seconds: float, cfg: AudioConfig, in_channels: list[int]) -> np.ndarray:
         in_dev, _ = self._resolve(cfg)
         extra = self._extra(cfg)
-        with self._lock:
-            rec = self.sd.rec(int(seconds * cfg.samplerate), samplerate=cfg.samplerate,
-                              device=in_dev, mapping=list(in_channels), dtype="float32",
-                              extra_settings=extra[0] if extra else None, blocking=True)
+        try:
+            with self._lock:
+                rec = self.sd.rec(int(seconds * cfg.samplerate), samplerate=cfg.samplerate,
+                                  device=in_dev, mapping=list(in_channels), dtype="float32",
+                                  extra_settings=extra[0] if extra else None, blocking=True)
+        except Exception as e:
+            raise self._friendly(e, cfg) from e
         return np.asarray(rec, dtype=np.float64)
 
     def abort(self) -> None:

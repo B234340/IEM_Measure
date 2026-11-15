@@ -18,7 +18,7 @@ class SweepConfig:
     f1: float = 10.0            # start frequency [Hz]
     f2: float = 22000.0         # end frequency [Hz] (clamped to 0.48*fs)
     duration: float = 2.0       # approximate sweep length [s]
-    level_dbfs: float = -12.0   # sine peak level, 0 dBFS = full-scale sine
+    level_dbfs: float = -20.0   # sine peak level, 0 dBFS = full-scale sine (IEMs are sensitive)
     repeats: int = 1            # sweeps averaged in one stream
     pre_silence: float = 0.5    # silence before the first sweep [s]
     gap: float = 1.0            # silence after each sweep [s] (>= latency + IR)

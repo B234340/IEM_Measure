@@ -134,7 +134,7 @@ def test_simulated_measurement_end_to_end():
     H = np.ones(band.sum(), complex)
     for b, a in iem.sections:
         H *= ss.freqz(b, a, worN=GRID[band], fs=FS)[1]
-    truth = 20 * np.log10(np.abs(H) * iem.gain) - 12.0  # level -12 dBFS
+    truth = 20 * np.log10(np.abs(H) * iem.gain) + req.sweep.level_dbfs
     err = tr.mag_db[band] - truth
     assert np.abs(err).max() < 0.3, np.abs(err).max()
     assert abs(tr.meta["delay_ms"] - 1789 / FS * 1e3) < 0.5

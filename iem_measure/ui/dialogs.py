@@ -94,10 +94,12 @@ class AudioSettingsDialog(QDialog):
         self.api.currentTextChanged.connect(self._fill_devices)
         self.in_dev.currentIndexChanged.connect(self._limits)
         self.out_dev.currentIndexChanged.connect(self._limits)
+        self.excl.toggled.connect(self._check_rates)
         i = self.api.findText(self.cfg.hostapi)
         self.api.setCurrentIndex(max(i, 0))
         self._fill_devices(self.api.currentText())
         self.sr.setCurrentIndex(max(0, self.sr.findData(self.cfg.samplerate)))
+        self._check_rates()
         self.mic_ch.setValue(self.cfg.mic_channel)
         self.ref_on.setChecked(self.cfg.ref_enabled)
         self.ref_ch.setValue(self.cfg.ref_channel)
@@ -134,6 +136,29 @@ class AudioSettingsDialog(QDialog):
         if do:
             self.out_l.setMaximum(do[1])
             self.out_r.setMaximum(do[1])
+        self._check_rates()
+
+    def _check_rates(self, *_):
+        """Label sample rates the selected devices do not accept."""
+        be = self.backends.get(self.api.currentText())
+        if be is None or not hasattr(self, "sr"):
+            return
+        cfg = self.result_config_preview()
+        ok = set(be.supported_rates(cfg, SAMPLE_RATES))
+        cur = self.sr.currentData()
+        for i, r in enumerate(SAMPLE_RATES):
+            self.sr.setItemText(i, f"{r} Hz" + ("" if r in ok else "  (非対応)"))
+        self._rates_ok = ok
+        if ok and cur not in ok:
+            self.sr.setCurrentIndex(self.sr.findData(max(ok, key=lambda r: (r == 48000, -abs(r - 48000)))))
+
+    def result_config_preview(self) -> AudioConfig:
+        c = AudioConfig.from_dict(self.cfg.to_dict())
+        c.hostapi = self.api.currentText()
+        c.in_device = (self.in_dev.currentData() or ("",))[0]
+        c.out_device = (self.out_dev.currentData() or ("",))[0]
+        c.exclusive = self.excl.isChecked() and "WASAPI" in c.hostapi
+        return c
 
     def result_config(self) -> AudioConfig:
         c = self.cfg
@@ -151,6 +176,11 @@ class AudioSettingsDialog(QDialog):
 
     def accept(self):
         c = self.result_config()
+        if getattr(self, "_rates_ok", None) and c.samplerate not in self._rates_ok:
+            r = QMessageBox.question(self, "設定", f"{c.samplerate} Hz はこのデバイスで使えない可能性があります。"
+                                     "このまま保存しますか？")
+            if r != QMessageBox.Yes:
+                return
         if c.ref_enabled and c.ref_channel == c.mic_channel:
             QMessageBox.warning(self, "設定", "マイク入力とループバック入力に同じチャンネルは使えません。")
             return
