@@ -1,7 +1,7 @@
 @echo off
 rem IEM Measure launcher for Windows: creates .venv on first run, then starts the app.
 setlocal
-cd /d "%~dp0"
+pushd "%~dp0"
 if not exist ".venv\Scripts\python.exe" (
     echo [IEM Measure] Creating virtual environment...
     py -3 -m venv .venv 2>nul || python -m venv .venv

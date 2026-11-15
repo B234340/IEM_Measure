@@ -721,8 +721,6 @@ class MainWindow(QMainWindow):
             return self._finish_job()
         t = res.trace
         t.meta["seat"] = self._step["seat"]
-        if self._job.seatings > 1:
-            t.visible = True
         self.add_trace(t)
         self._job_traces.append(t)
         self._autosave()

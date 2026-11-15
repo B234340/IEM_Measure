@@ -1,7 +1,7 @@
 @echo off
 rem Builds a standalone folder dist\IEM_Measure\IEM_Measure.exe with PyInstaller.
 setlocal
-cd /d "%~dp0"
+pushd "%~dp0"
 if not exist ".venv\Scripts\python.exe" (
     py -3 -m venv .venv 2>nul || python -m venv .venv
 )

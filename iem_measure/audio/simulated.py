@@ -80,6 +80,9 @@ class SimulatedBackend:
     def default_hostapi(self) -> str:
         return SIM_HOSTAPI
 
+    def supported_rates(self, cfg: AudioConfig, rates: list[int]) -> list[int]:
+        return list(rates)
+
     def _iem(self, fs, ch) -> VirtualIEM:
         key = (fs, ch)
         if key not in self._iems:
