@@ -13,6 +13,8 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, 
 
 from ..audio.backend import SIM_HOSTAPI, AudioConfig
 from ..dsp.analysis import WindowConfig
+from ..calfiles import (CalibrationSet, CouplerInfo, find_calibration_set, read_coupler_info,
+                        spl_offset_from_sensitivity)
 from ..fileio import load_calibration
 from ..measure import Calibration, measure_spl_offset
 from .worker import Task
@@ -349,25 +351,47 @@ class LevelCheckDialog(QDialog):
         super().done(r)
 
 
+CAL_FILTER = "校正ファイル (*.mic *.txt *.cal *.frd *.csv);;すべて (*)"
+INFO_FILTER = "カップラー情報 (*.xls *.xlsx);;すべて (*)"
+
+
 class CalibrationDialog(QDialog):
-    def __init__(self, backend, cfg: AudioConfig, calib: Calibration, paths: dict, parent=None):
+    def __init__(self, backend, cfg: AudioConfig, calib: Calibration, paths: dict, parent=None,
+                 fullscale_dbu: float = 10.0):
         super().__init__(parent)
         self.setWindowTitle("校正")
-        self.setMinimumWidth(560)
+        self.setMinimumWidth(620)
         self.backend, self.cfg = backend, cfg
-        self.calib = Calibration(calib.spl_offset_db, calib.spl_calibrated, calib.mic_cal,
-                                 calib.mic_cal_name, calib.coupler_cal, calib.coupler_cal_name)
+        self.calib = calib.copy()
         self.paths = dict(paths)
         self._task = None
         lay = QVBoxLayout(self)
 
-        g = QGroupBox("補正ファイル (周波数 [Hz], dB の 2 列テキスト)")
+        # --- one-step folder load ----------------------------------------
+        row = QHBoxLayout()
+        b = QPushButton("校正フォルダを読み込む…")
+        b.setToolTip("フォルダ内の校正データ (.mic など) とカップラー情報 (.xls) をまとめて読み込みます")
+        b.clicked.connect(self._choose_folder)
+        row.addWidget(b)
+        hint = QLabel("カップラーに付属の校正データ一式 (例: 44600.mic, coupler_information\\44600.xls) を選択")
+        hint.setObjectName("muted")
+        hint.setWordWrap(True)
+        row.addWidget(hint, 1)
+        lay.addLayout(row)
+
+        g = QGroupBox("補正ファイル (周波数 [Hz], dB の 2 列テキスト / .mic)")
         gf = QFormLayout(g)
         self.mic_lbl = QLabel()
         self.cpl_lbl = QLabel()
+        self.info_lbl = QLabel()
         gf.addRow("マイク校正", self._file_row(self.mic_lbl, "mic"))
         gf.addRow("カップラー補正", self._file_row(self.cpl_lbl, "coupler"))
-        note = QLabel("ファイルの値は測定値から差し引かれます (マイク/カップラーの偏差)。"
+        gf.addRow("カップラー情報", self._file_row(self.info_lbl, "info"))
+        self.info_detail = QLabel()
+        self.info_detail.setObjectName("muted")
+        self.info_detail.setWordWrap(True)
+        gf.addRow("", self.info_detail)
+        note = QLabel("校正ファイルの値は測定値から差し引かれます (1 kHz を 0 dB として適用)。"
                       "変更は以降の測定に適用されます。")
         note.setObjectName("muted")
         note.setWordWrap(True)
@@ -386,22 +410,44 @@ class CalibrationDialog(QDialog):
         row.addWidget(self.use_spl)
         row.addStretch(1)
         v.addLayout(row)
+
         row = QHBoxLayout()
-        row.addWidget(QLabel("校正器"))
+        row.addWidget(QLabel("① 校正器"))
         self.ref_spl = QComboBox()
-        for s in (94.0, 114.0):
-            self.ref_spl.addItem(f"{s:.0f} dB SPL @ 1 kHz", s)
+        for sp in (94.0, 114.0):
+            self.ref_spl.addItem(f"{sp:.0f} dB SPL @ 1 kHz", sp)
         row.addWidget(self.ref_spl)
         self.cal_btn = QPushButton("校正器で測定 (3 秒)")
         self.cal_btn.clicked.connect(self._run_calibrator)
         row.addWidget(self.cal_btn)
         row.addStretch(1)
         v.addLayout(row)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("② 感度"))
+        self.sens = QDoubleSpinBox(decimals=2, minimum=0.01, maximum=10000, suffix=" mV/Pa")
+        self.sens.setValue(26.9 if not self.calib.coupler_info else
+                           float(self.calib.coupler_info.get("sensitivity_mv_pa") or 26.9))
+        row.addWidget(self.sens)
+        row.addWidget(QLabel("入力フルスケール"))
+        self.fs_dbu = QDoubleSpinBox(decimals=1, minimum=-40, maximum=40, suffix=" dBu")
+        self.fs_dbu.setValue(fullscale_dbu)
+        self.fs_dbu.setToolTip("入力が 0 dBFS (フルスケールのサイン波) になる電圧。\n"
+                               "インターフェースの仕様の「最大入力レベル」(その時のゲイン設定) を入力します。")
+        row.addWidget(self.fs_dbu)
+        b = QPushButton("感度から計算")
+        b.clicked.connect(self._from_sensitivity)
+        row.addWidget(b)
+        row.addStretch(1)
+        v.addLayout(row)
+
         self.cal_status = QLabel("")
         self.cal_status.setObjectName("muted")
         self.cal_status.setWordWrap(True)
         v.addWidget(self.cal_status)
-        note = QLabel("校正器をカップラーに装着し、測定時と同じ入力ゲインで実行してください。"
+        note = QLabel("① は校正器をカップラーに装着し、測定時と同じ入力ゲインで実行します (最も正確)。\n"
+                      "② は入力ゲインが既知 (最小ゲインなど仕様値が分かる設定) の場合に使えます。"
+                      "マイクの電源 (IEPE/CCP など) による利得も含めて考えてください。"
                       "ゲインを変えたら再校正が必要です。")
         note.setObjectName("muted")
         note.setWordWrap(True)
@@ -431,32 +477,98 @@ class CalibrationDialog(QDialog):
     def _refresh(self):
         self.mic_lbl.setText(self.calib.mic_cal_name or "なし")
         self.cpl_lbl.setText(self.calib.coupler_cal_name or "なし")
-
-    def _choose(self, kind: str):
-        start = self.paths.get(kind, "")
-        path, _ = QFileDialog.getOpenFileName(self, "補正ファイルを選択", start,
-                                              "テキスト (*.txt *.cal *.frd *.csv);;すべて (*)")
-        if not path:
+        info = CouplerInfo.from_dict(self.calib.coupler_info)
+        if info is None:
+            self.info_lbl.setText("なし")
+            self.info_detail.setText("")
             return
+        self.info_lbl.setText(Path(info.source).name if info.source else "読み込み済み")
+        lines = [info.summary()]
+        if info.conditions:
+            lines.append("校正条件: " + ", ".join(f"{k} {v}" for k, v in info.conditions.items()))
+        if info.response_note:
+            lines.append(f"周波数特性: {info.response_note}")
+        age = info.age_days()
+        if age is not None and age > 365:
+            lines.append(f"⚠ 校正から {age // 30} か月経過しています")
+        self.info_detail.setText("\n".join(lines))
+
+    def _set_response(self, kind: str, path: str) -> bool:
         try:
             cal = load_calibration(path)
         except Exception as e:
-            QMessageBox.critical(self, "校正", f"読み込めません:\n{e}")
-            return
+            QMessageBox.critical(self, "校正", f"読み込めません:\n{path}\n{e}")
+            return False
         if kind == "mic":
             self.calib.mic_cal, self.calib.mic_cal_name = cal, Path(path).name
         else:
             self.calib.coupler_cal, self.calib.coupler_cal_name = cal, Path(path).name
         self.paths[kind] = path
+        return True
+
+    def _set_info(self, path: str) -> bool:
+        try:
+            info = read_coupler_info(path)
+        except Exception as e:
+            QMessageBox.critical(self, "校正", f"カップラー情報を読み込めません:\n{path}\n{e}")
+            return False
+        self.calib.coupler_info = info.to_dict()
+        self.paths["info"] = path
+        if info.sensitivity_mv_pa:
+            self.sens.setValue(info.sensitivity_mv_pa)
+        return True
+
+    def _choose(self, kind: str):
+        start = self.paths.get(kind, "") or self.paths.get("folder", "")
+        flt = INFO_FILTER if kind == "info" else CAL_FILTER
+        path, _ = QFileDialog.getOpenFileName(self, "ファイルを選択", start, flt)
+        if not path:
+            return
+        ok = self._set_info(path) if kind == "info" else self._set_response(kind, path)
+        if ok:
+            self._refresh()
+
+    def _choose_folder(self):
+        d = QFileDialog.getExistingDirectory(self, "校正フォルダを選択", self.paths.get("folder", ""))
+        if d:
+            self.load_folder(d)
+
+    def load_folder(self, folder: str) -> CalibrationSet:
+        cs = find_calibration_set(folder)
+        self.paths["folder"] = folder
+        msgs = []
+        if cs.response_path and self._set_response("mic", str(cs.response_path)):
+            msg = f"マイク校正: {cs.response_path.name} ({cs.response_points} 点)"
+            if cs.alternatives:
+                msg += "  ※ " + ", ".join(p.name for p in cs.alternatives) + " より詳細なため選択"
+            msgs.append(msg)
+        if cs.info_path and cs.info:
+            self.calib.coupler_info = cs.info.to_dict()
+            self.paths["info"] = str(cs.info_path)
+            if cs.info.sensitivity_mv_pa:
+                self.sens.setValue(cs.info.sensitivity_mv_pa)
+            msgs.append(f"カップラー情報: {cs.info_path.name}")
+        msgs += cs.messages
+        self.cal_status.setText("\n".join(msgs))
         self._refresh()
+        return cs
 
     def _clear(self, kind: str):
         if kind == "mic":
             self.calib.mic_cal, self.calib.mic_cal_name = None, ""
-        else:
+        elif kind == "coupler":
             self.calib.coupler_cal, self.calib.coupler_cal_name = None, ""
+        else:
+            self.calib.coupler_info = None
         self.paths[kind] = ""
         self._refresh()
+
+    def _from_sensitivity(self):
+        off = spl_offset_from_sensitivity(self.sens.value(), self.fs_dbu.value())
+        self.offset.setValue(off)
+        self.use_spl.setChecked(True)
+        self.cal_status.setText(f"感度 {self.sens.value():g} mV/Pa、フルスケール {self.fs_dbu.value():+.1f} dBu "
+                                f"→ 94 dB SPL が {94 - off:.2f} dBFS、オフセット {off:.2f} dB")
 
     def _run_calibrator(self):
         self.cal_btn.setEnabled(False)
@@ -469,7 +581,15 @@ class CalibrationDialog(QDialog):
         off, level = res
         self.offset.setValue(off)
         self.use_spl.setChecked(True)
-        self.cal_status.setText(f"校正器の読み: {level:.2f} dBFS → オフセット {off:.2f} dB")
+        msg = f"校正器の読み: {level:.2f} dBFS → オフセット {off:.2f} dB"
+        # implied input full scale for the stated sensitivity (sanity check)
+        sens = self.sens.value()
+        if sens > 0:
+            ref = self.ref_spl.currentData()
+            v_rms = sens / 1000 * 10 ** ((ref - 94) / 20)
+            fs_dbu = 20 * np.log10(v_rms / 0.7745967) - level
+            msg += f"  (感度 {sens:g} mV/Pa なら入力フルスケール ≈ {fs_dbu:+.1f} dBu)"
+        self.cal_status.setText(msg)
         self.cal_btn.setEnabled(True)
 
     def _cal_failed(self, msg):
@@ -479,6 +599,7 @@ class CalibrationDialog(QDialog):
     def values(self) -> tuple[Calibration, dict]:
         self.calib.spl_offset_db = self.offset.value() if self.use_spl.isChecked() else 0.0
         self.calib.spl_calibrated = self.use_spl.isChecked()
+        self.paths["fullscale_dbu"] = self.fs_dbu.value()
         return self.calib, self.paths
 
 

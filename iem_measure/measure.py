@@ -8,7 +8,7 @@ import numpy as np
 
 from .audio.backend import AudioConfig
 from .dsp.analysis import WindowConfig, analyze
-from .dsp.grid import GRID
+from .dsp.grid import GRID, value_at
 from .dsp.sweep import (SweepConfig, average_periods, build_playback, deconvolve,
                         effective_f2, synced_sweep)
 from .model import KIND_MEAS, Trace
@@ -18,18 +18,35 @@ from .model import KIND_MEAS, Trace
 class Calibration:
     spl_offset_db: float = 0.0           # dBFS(sine) -> dB SPL; 0 = show dBFS
     spl_calibrated: bool = False
-    mic_cal: np.ndarray | None = None    # mic response on GRID (subtracted)
+    mic_cal: np.ndarray | None = None    # mic / coupler-mic response on GRID (subtracted)
     mic_cal_name: str = ""
     coupler_cal: np.ndarray | None = None
     coupler_cal_name: str = ""
+    coupler_info: dict | None = None     # CouplerInfo.to_dict() (serial, sensitivity, ...)
 
     def total(self) -> np.ndarray | None:
-        parts = [c for c in (self.mic_cal, self.coupler_cal) if c is not None]
+        """Curve subtracted from measurements.
+
+        The mic response is referenced to 0 dB at 1 kHz, the frequency at which
+        the SPL offset is determined (94 dB calibrator / stated sensitivity),
+        so applying it never shifts the calibrated level at 1 kHz.
+        """
+        parts = []
+        if self.mic_cal is not None:
+            ref = value_at(self.mic_cal, 1000.0)
+            parts.append(self.mic_cal - (ref if np.isfinite(ref) else 0.0))
+        if self.coupler_cal is not None:
+            parts.append(self.coupler_cal)
         return np.sum(parts, axis=0) if parts else None
 
     @property
     def unit(self) -> str:
         return "dB SPL" if self.spl_calibrated else "dBFS"
+
+    def copy(self) -> "Calibration":
+        return Calibration(self.spl_offset_db, self.spl_calibrated, self.mic_cal, self.mic_cal_name,
+                           self.coupler_cal, self.coupler_cal_name,
+                           dict(self.coupler_info) if self.coupler_info else None)
 
 
 @dataclass
@@ -110,6 +127,7 @@ def run_measurement(backend, req: MeasureRequest) -> MeasureResult:
         "gain_offset_db": gain_offset, "unit": req.calib.unit,
         "spl_offset_db": req.calib.spl_offset_db,
         "mic_cal": req.calib.mic_cal_name, "coupler_cal": req.calib.coupler_cal_name,
+        "coupler_serial": (req.calib.coupler_info or {}).get("serial", ""),
         "peak_index": an.peak, "delay_ms": an.delay_s * 1e3, "input_peak_dbfs": peak_dbfs,
         "max_harmonic": req.max_harmonic,
     }

@@ -108,3 +108,22 @@ def test_portable_marker(tmp_path, monkeypatch):
     assert paths._home() is None
     (tmp_path / "portable.txt").write_text("x")
     assert paths._home() == tmp_path / "data"
+
+
+def test_calibration_dialog_load_folder(app, tmp_path):
+    from iem_measure.audio.backend import AudioConfig
+    from iem_measure.audio.simulated import SimulatedBackend
+    from iem_measure.measure import Calibration
+    from iem_measure.ui.dialogs import CalibrationDialog
+    lines = ["Freq      dB\tComment: \t"] + [f"\t{10 * 2 ** (i / 24):.5f}\t0.10000" for i in range(250)]
+    (tmp_path / "999_per24.mic").write_bytes(("\r\n".join(lines) + "\r\n").encode())
+    d = CalibrationDialog(SimulatedBackend(), AudioConfig(), Calibration(), {})
+    cs = d.load_folder(str(tmp_path))
+    assert cs.response_path.name == "999_per24.mic"
+    c, paths = d.values()
+    assert c.mic_cal_name == "999_per24.mic" and paths["folder"] == str(tmp_path)
+    d.sens.setValue(26.9)
+    d.fs_dbu.setValue(10.0)
+    d._from_sensitivity()
+    c, _ = d.values()
+    assert c.spl_calibrated and abs(c.spl_offset_db - 133.19) < 0.01
