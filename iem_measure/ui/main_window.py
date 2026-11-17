@@ -98,8 +98,10 @@ class MainWindow(QMainWindow):
         raw = self.settings.value("calib", "")
         d = json.loads(raw) if raw else {}
         c = Calibration(spl_offset_db=float(d.get("spl_offset_db", 0.0)),
-                        spl_calibrated=bool(d.get("spl_calibrated", False)))
-        paths = {"mic": d.get("mic", ""), "coupler": d.get("coupler", "")}
+                        spl_calibrated=bool(d.get("spl_calibrated", False)),
+                        coupler_info=d.get("coupler_info") or None)
+        paths = {"mic": d.get("mic", ""), "coupler": d.get("coupler", ""), "info": d.get("info", ""),
+                 "folder": d.get("folder", ""), "fullscale_dbu": float(d.get("fullscale_dbu", 10.0))}
         for kind in ("mic", "coupler"):
             p = paths[kind]
             if p and Path(p).exists():
@@ -121,7 +123,11 @@ class MainWindow(QMainWindow):
         s.setValue("calib", json.dumps({"spl_offset_db": self.calib.spl_offset_db,
                                         "spl_calibrated": self.calib.spl_calibrated,
                                         "mic": self.cal_paths.get("mic", ""),
-                                        "coupler": self.cal_paths.get("coupler", "")}))
+                                        "coupler": self.cal_paths.get("coupler", ""),
+                                        "info": self.cal_paths.get("info", ""),
+                                        "folder": self.cal_paths.get("folder", ""),
+                                        "fullscale_dbu": self.cal_paths.get("fullscale_dbu", 10.0),
+                                        "coupler_info": self.calib.coupler_info}, ensure_ascii=False))
         s.setValue("view", json.dumps(self._view_state()))
         s.setValue("theme", self.theme.name)
         s.setValue("asio", self.asio_enabled)
@@ -789,7 +795,8 @@ class MainWindow(QMainWindow):
         dlg.exec()
 
     def calibration(self):
-        dlg = CalibrationDialog(self._backend(), self.audio, self.calib, self.cal_paths, self)
+        dlg = CalibrationDialog(self._backend(), self.audio, self.calib, self.cal_paths, self,
+                                fullscale_dbu=float(self.cal_paths.get("fullscale_dbu", 10.0)))
         if dlg.exec():
             self.calib, self.cal_paths = dlg.values()
             self._save_settings()
@@ -810,6 +817,14 @@ class MainWindow(QMainWindow):
         cal.append(f"マイク校正: {self.calib.mic_cal_name or 'なし'}")
         if self.calib.coupler_cal_name:
             cal.append(f"カップラー補正: {self.calib.coupler_cal_name}")
+        ci = self.calib.coupler_info or {}
+        if ci:
+            txt = f"カップラー: S/N {ci.get('serial') or '?'}"
+            if ci.get("sensitivity_mv_pa"):
+                txt += f", {ci['sensitivity_mv_pa']:g} mV/Pa"
+            if ci.get("cal_date"):
+                txt += f", 校正 {ci['cal_date']}"
+            cal.append(txt)
         self.panel.cal_label.setText("\n".join(cal))
         self.info_label.setText(("デモ (シミュレーション)  |  " if sim else "") +
                                 f"{a.samplerate / 1000:g} kHz  |  {self.calib.unit}")

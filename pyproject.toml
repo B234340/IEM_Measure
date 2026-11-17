@@ -13,6 +13,7 @@ dependencies = [
     "sounddevice>=0.4.7",
     "pyqtgraph>=0.13.7",
     "PySide6-Essentials>=6.6",
+    "xlrd>=2.0",
 ]
 
 [project.optional-dependencies]
