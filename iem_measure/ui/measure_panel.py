@@ -19,6 +19,9 @@ class Job:
     channels: list[str]      # e.g. ["L", "R"]
     seatings: int            # number of (re)seatings
     auto_average: bool
+    mode: str = "fr"         # "fr" = frequency response, "z" = impedance, "room" = sound field
+    series_ohm: float = 100.0
+    room_post_ms: float = 1000.0
 
 
 class MeasurePanel(QWidget):
@@ -93,6 +96,48 @@ class MeasurePanel(QWidget):
         v = QVBoxLayout(g)
         f = QFormLayout()
         f.setLabelAlignment(Qt.AlignRight)
+        self.mode = QComboBox()
+        self.mode.addItem("周波数特性 (SPL)", "fr")
+        self.mode.addItem("音場 (スピーカー / 部屋)", "room")
+        self.mode.addItem("空間特性 (2 マイク)", "spatial")
+        self.mode.addItem("インピーダンス", "z")
+        self.mode.setToolTip("音場: スピーカー/部屋をマイクで測定し、残響 (RT60)・明瞭度・\n"
+                             "スペクトログラムを解析します。\n"
+                             "空間特性: 左右のマイクでクロストーク・L/R マッチング・定位を測定します。\n"
+                             "インピーダンス: 直列抵抗を介して IEM を駆動し、\n"
+                             "負荷側とドライバ側の電圧から Z = R·H/(1−H) を求めます")
+        f.addRow("種類", self.mode)
+        self.z_r = QDoubleSpinBox(decimals=1, minimum=1, maximum=10000, suffix=" Ω")
+        self.z_r.setValue(100.0)
+        self.z_r.setToolTip("出力と IEM の間に直列に入れる抵抗の値")
+        f.addRow("直列抵抗", self.z_r)
+        self.z_hint = QLabel("接続: 出力 ─ [R] ─ IEM 両端 → 入力 ch1 (負荷側)、\n"
+                             "ドライバ側 → 入力 ch2 (基準)。\n"
+                             "デバイス設定で「ループバック基準を使う」を有効にしてください。")
+        self.z_hint.setObjectName("muted")
+        self.z_hint.setWordWrap(True)
+        f.addRow(self.z_hint)
+        self.room_post = QDoubleSpinBox(decimals=0, minimum=100, maximum=5000, singleStep=100,
+                                        suffix=" ms")
+        self.room_post.setValue(1000.0)
+        self.room_post.setToolTip("周波数特性の解析窓 (ピーク後)。残響解析は記録された IR 全体を使います")
+        f.addRow("解析窓 (残響用)", self.room_post)
+        self.room_hint = QLabel("スピーカー/部屋をマイクで測定します。後無音 (gap) は\n"
+                                "解析窓 + 0.3 秒以上に自動で延長されます。\n"
+                                "残響時間・明瞭度・スペクトログラムは「音場 (残響)」タブに表示されます。")
+        self.room_hint.setObjectName("muted")
+        self.room_hint.setWordWrap(True)
+        f.addRow(self.room_hint)
+        self.spatial_hint = QLabel("L/R 出力を IEM/ヘッドホンへ、左耳マイク → 入力 ch1、\n"
+                                   "右耳マイク → 入力 ch2 (基準入力) に接続します。\n"
+                                   "デバイス設定で「ループバック基準を使う」を有効にしてください。\n"
+                                   "チャンネルで L / R / L→R を選択できます。\n"
+                                   "L / R 単独は片方向のクロストークのみ、L→R では L/R マッチングと\n"
+                                   "中央定位 (ILD/ITD) も測定します (マイク感度はそろえてください)。")
+        self.spatial_hint.setObjectName("muted")
+        self.spatial_hint.setWordWrap(True)
+        f.addRow(self.spatial_hint)
+        self._form = f
         self.name = QLineEdit("IEM")
         self.name.setPlaceholderText("例: 自作IEM v2")
         f.addRow("名前", self.name)
@@ -134,8 +179,30 @@ class MeasurePanel(QWidget):
         v.addWidget(self.warn)
         lay.addWidget(g)
         lay.addStretch(1)
+        self.mode.currentIndexChanged.connect(self._mode_changed)
+        self._mode_changed()
 
     # ------------------------------------------------------------------
+    def _mode_changed(self, *_):
+        mode = self.mode.currentData()
+        z, room, spatial = mode == "z", mode == "room", mode == "spatial"
+        for w, visible in ((self.z_r, z), (self.z_hint, z),
+                           (self.room_post, room), (self.room_hint, room),
+                           (self.spatial_hint, spatial)):
+            w.setVisible(visible)
+            label = self._form.labelForField(w)
+            if label is not None:
+                label.setVisible(visible)
+        if spatial:
+            text = "空間特性測定"
+        elif z:
+            text = "インピーダンス測定"
+        elif room:
+            text = "音場測定"
+        else:
+            text = "測定開始"
+        self.start_btn.setText(f"▶  {text}  (F5)")
+
     def sweep_config(self) -> SweepConfig:
         return SweepConfig(f1=self.f1.value(), f2=self.f2.value(), duration=self.length.currentData(),
                            level_dbfs=self.level.value(), repeats=self.repeats.value(),
@@ -151,10 +218,16 @@ class MeasurePanel(QWidget):
         self.gap.setValue(c.gap)
 
     def job(self) -> Job:
+        mode = self.mode.currentData()
         val = self.ch_group.checkedButton().property("val")
-        chans = ["L", "R"] if val == "LR" else [val]
+        if mode == "spatial":
+            chans = ["LR"] if val == "LR" else [val]
+        else:
+            chans = ["L", "R"] if val == "LR" else [val]
         return Job(name=self.name.text().strip() or "IEM", channels=chans,
-                   seatings=self.seatings.value(), auto_average=self.auto_avg.isChecked())
+                   seatings=self.seatings.value(), auto_average=self.auto_avg.isChecked(),
+                   mode=mode, series_ohm=self.z_r.value(),
+                   room_post_ms=self.room_post.value())
 
     def set_busy(self, busy: bool, text: str = "") -> None:
         self.start_btn.setEnabled(not busy)

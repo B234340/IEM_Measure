@@ -1,11 +1,13 @@
 """Trace list: visibility, colour, name, context actions."""
 from __future__ import annotations
 
+import numpy as np
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QHBoxLayout, QListWidget, QListWidgetItem,
                                QMenu, QToolButton, QVBoxLayout, QWidget, QLabel)
 
+from ..dsp.grid import value_at
 from ..model import KIND_DERIVED, KIND_IMPORT, KIND_MEAS, KIND_TARGET, Trace
 
 _KIND_LABEL = {KIND_MEAS: "", KIND_IMPORT: "インポート", KIND_DERIVED: "演算", KIND_TARGET: "ターゲット"}
@@ -90,7 +92,32 @@ class TraceList(QWidget):
     def _tooltip(self, t: Trace) -> str:
         m = t.meta
         lines = [t.name]
-        if _KIND_LABEL.get(t.kind):
+        if t.impedance is not None:
+            lines.append("種類: インピーダンス")
+            z1k = value_at(t.impedance, 1000.0)
+            if np.isfinite(z1k):
+                lines.append(f"|Z| @ 1 kHz: {z1k:.2f} Ω")
+            if m.get("series_ohm"):
+                lines.append(f"直列抵抗: {m['series_ohm']:g} Ω")
+        elif t.is_spatial:
+            lines.append("種類: 空間特性 (2 マイク)")
+            sides = m.get("sides", "LR")
+            lines.append("測定範囲: " + {"L": "L 単独", "R": "R 単独", "LR": "L→R"}.get(sides, sides))
+            cross = []
+            if t.crosstalk_l is not None:
+                v = value_at(t.crosstalk_l, 1000.0)
+                cross.append(f"R→L {v:.1f} dB" if np.isfinite(v) else "R→L —")
+            if t.crosstalk_r is not None:
+                v = value_at(t.crosstalk_r, 1000.0)
+                cross.append(f"L→R {v:.1f} dB" if np.isfinite(v) else "L→R —")
+            if cross:
+                lines.append("クロストーク @ 1 kHz: " + " / ".join(cross))
+            itd = m.get("itd_median_ms")
+            if itd is not None and np.isfinite(itd):
+                lines.append(f"ITD (300–3k): {itd:+.3f} ms")
+        elif m.get("purpose") == "room":
+            lines.append("種類: 音場 (スピーカー / 部屋)")
+        elif _KIND_LABEL.get(t.kind):
             lines.append(f"種類: {_KIND_LABEL[t.kind]}")
         if m.get("date"):
             lines.append(f"日時: {m['date']}")
@@ -111,6 +138,13 @@ class TraceList(QWidget):
     def current_id(self) -> str | None:
         it = self.list.currentItem()
         return it.data(Qt.UserRole) if it else None
+
+    def select_id(self, tid: str) -> None:
+        """Select the trace with ``tid`` (e.g. the one just measured)."""
+        for i in range(self.list.count()):
+            if self.list.item(i).data(Qt.UserRole) == tid:
+                self.list.setCurrentRow(i)
+                return
 
     def selected_ids(self) -> list[str]:
         ids = [it.data(Qt.UserRole) for it in self.list.selectedItems()]
@@ -147,6 +181,10 @@ class TraceList(QWidget):
 
     def _menu(self, pos):
         ids = self.selected_ids()
+        sel = [t for t in (self._by_id(i) for i in ids) if t is not None]
+        has_fr = any(t.impedance is None and not t.is_spatial for t in sel)
+        has_z = any(t.impedance is not None for t in sel)
+        has_spatial = any(t.is_spatial for t in sel)
         m = QMenu(self)
         def add(text, act, enabled=True):
             a = QAction(text, m)
@@ -154,6 +192,9 @@ class TraceList(QWidget):
             a.triggered.connect(lambda: self.actionRequested.emit(act, ids))
             m.addAction(a)
         n = len(ids)
+        kinds = {("z" if t.impedance is not None else "spatial" if t.is_spatial
+                  else "fr") for t in sel}
+        mixed = len(kinds) > 1
         add("名前を変更", "rename", n == 1)
         add("色を変更…", "color", n >= 1)
         add("オフセット (dB)…", "offset", n >= 1)
@@ -162,11 +203,13 @@ class TraceList(QWidget):
         add("すべて表示", "show_all")
         m.addSeparator()
         add("平均を作成", "average", n >= 2)
-        add("差分を作成 (A − B)", "difference", n == 2)
-        add("ターゲットに設定", "set_target", n == 1)
+        add("差分を作成 (A − B)", "difference", n == 2 and not mixed and not has_spatial)
+        add("ターゲットに設定", "set_target", n == 1 and has_fr)
         add("複製", "duplicate", n >= 1)
         m.addSeparator()
-        add("周波数特性をエクスポート…", "export_fr", n >= 1)
+        add("周波数特性をエクスポート…", "export_fr", n >= 1 and has_fr)
+        add("インピーダンスを CSV でエクスポート…", "export_z", n == 1 and has_z)
+        add("空間特性を CSV でエクスポート…", "export_spatial", n == 1 and has_spatial)
         add("歪み (THD) をエクスポート…", "export_thd", n == 1)
         add("インパルス応答を WAV で保存…", "export_ir", n == 1)
         add("窓を変えて再解析…", "reanalyze", n >= 1)

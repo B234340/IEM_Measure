@@ -99,6 +99,120 @@ def test_open_path_after_autosave_restore(app, tmp_path):
     w.close()
 
 
+def test_impedance_measurement_gui(app, tmp_path):
+    from iem_measure.ui.main_window import MainWindow
+    w = MainWindow()
+    w.show()
+    _wait(app, lambda: w.trace_list.list is not None)
+    w.audio.ref_enabled = True
+    w.audio.ref_channel = 2
+    w.panel.mode.setCurrentIndex(w.panel.mode.findData("z"))
+    assert w.panel.z_r.isVisibleTo(w.panel)
+    w.panel.seatings.setValue(1)
+    w.panel.length.setCurrentIndex(0)
+    w.start_measurement()
+    _wait(app, lambda: w._task is None and not w._queue and w._job is None)
+    assert len(w.traces) == 2
+    assert all(t.impedance is not None for t in w.traces)
+    assert w.z_plot._specs and w.z_phase_plot._specs
+    for i in range(w.smooth.count()):
+        w.smooth.setCurrentIndex(i)
+    w.fit_view()
+    w.reset_x()
+    w.project_path = str(tmp_path / "z.iemproj")
+    assert w.save_project()
+    w.dirty = False
+    w.close()
+
+
+def test_room_measurement_gui(app, tmp_path):
+    from iem_measure.ui.main_window import MainWindow
+    w = MainWindow()
+    w.show()
+    _wait(app, lambda: w.trace_list.list is not None)
+    w.panel.mode.setCurrentIndex(w.panel.mode.findData("room"))
+    assert w.panel.room_post.isVisibleTo(w.panel)
+    w.panel.seatings.setValue(1)
+    w.panel.length.setCurrentIndex(0)
+    w.start_measurement()
+    _wait(app, lambda: w._task is None and not w._queue and w._job is None)
+    assert len(w.traces) == 2
+    assert all(t.meta.get("purpose") == "room" for t in w.traces)
+    assert w.tabs.currentIndex() == w.room_tab_index
+    assert w.room_info.text() and w.room_decay_plot._specs
+    w.room_mode.setCurrentIndex(w.room_mode.findData("spec"))
+    app.processEvents()
+    assert w.room_spec_plot._img.scene() is w.room_spec_plot.scene()
+    assert w.room_spec_plot._rows.size > 0
+    w.room_mode.setCurrentIndex(w.room_mode.findData("decay"))
+    w.fit_view()
+    w.project_path = str(tmp_path / "room.iemproj")
+    assert w.save_project()
+    w.dirty = False
+    w.close()
+
+
+def test_spatial_measurement_gui(app, tmp_path):
+    from iem_measure.ui.main_window import MainWindow
+    w = MainWindow()
+    w.show()
+    _wait(app, lambda: w.trace_list.list is not None)
+    w.audio.ref_enabled = True
+    w.audio.ref_channel = 2
+    w.audio.out_left, w.audio.out_right = 1, 2
+    w.panel.mode.setCurrentIndex(w.panel.mode.findData("spatial"))
+    assert w.panel.spatial_hint.isVisibleTo(w.panel)
+    assert all(b.isEnabled() for b in w.panel.ch_group.buttons())
+    w.panel.ch_group.button(0).setChecked(True)  # L only
+    w.panel.seatings.setValue(1)
+    w.panel.length.setCurrentIndex(0)
+    w.start_measurement()
+    _wait(app, lambda: w._task is None and not w._queue and w._job is None)
+    assert len(w.traces) == 1
+    t = w.traces[0]
+    assert t.crosstalk_l is not None and t.crosstalk_r is None
+    assert t.match_db is None and t.ild_db is None and t.itd_ms is None
+    assert t.meta.get("purpose") == "spatial" and t.meta.get("sides") == "L"
+    assert w.tabs.currentIndex() == w.spatial_tab_index
+    assert len(w.spatial_plot._specs) == 1
+    for i in range(w.spatial_mode.count()):
+        w.spatial_mode.setCurrentIndex(i)
+    w.fit_view()
+    w.reset_x()
+    w.project_path = str(tmp_path / "spatial.iemproj")
+    assert w.save_project()
+    w.dirty = False
+    w.close()
+
+
+def test_transient_tab_gui(app, tmp_path):
+    from iem_measure.ui.main_window import MainWindow
+    w = MainWindow()
+    w.show()
+    _wait(app, lambda: w.trace_list.list is not None)
+    w.panel.seatings.setValue(1)
+    w.panel.length.setCurrentIndex(0)
+    w.start_measurement()
+    _wait(app, lambda: w._task is None and not w._queue and w._job is None)
+    t = w.traces[-1]
+    w.trace_list.select_id(t.id)
+    w.tabs.setCurrentIndex(w.transient_tab_index)
+    app.processEvents()
+    assert w.transient_step_plot._specs
+    assert "立ち上がり" in w.transient_metrics.text()
+    for i in range(w.transient_range.count()):
+        w.transient_range.setCurrentIndex(i)
+        app.processEvents()
+        assert w.transient_step_plot._specs
+    w.transient_mode.setCurrentIndex(w.transient_mode.findData("csd"))
+    app.processEvents()
+    assert w.transient_spec_plot._rows.size > 0
+    w.transient_mode.setCurrentIndex(w.transient_mode.findData("step"))
+    app.processEvents()
+    w.dirty = False
+    w.close()
+
+
 def test_portable_marker(tmp_path, monkeypatch):
     import sys
     from iem_measure.ui import paths

@@ -9,7 +9,7 @@ import numpy as np
 from scipy.io import wavfile
 
 from . import APP_NAME, __version__
-from .dsp.curves import smooth_db
+from .dsp.curves import smooth_db, smooth_linear
 from .dsp.grid import GRID, curve_to_grid
 
 _SPLIT = re.compile(r"[\s,;]+")
@@ -110,6 +110,56 @@ def export_csv(path: str | Path, mag: np.ndarray, smoothing: int = 0, ppo_out: i
     m = smooth_db(mag, smoothing)
     f, m, _ = _export_points(m, None, ppo_out, f_lo, f_hi)
     rows = ["frequency,raw"] + [f"{f[i]:.3f},{m[i]:.3f}" for i in range(len(f))]
+    Path(path).write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+
+def export_impedance_csv(path: str | Path, z_ohm: np.ndarray, z_phase_deg: np.ndarray | None = None,
+                         smoothing: int = 0, ppo_out: int = 48, f_lo: float = 10,
+                         f_hi: float = 24000) -> None:
+    """``frequency,ohm,phase_deg`` CSV (phase column empty when unknown)."""
+    z = np.asarray(z_ohm, dtype=float)
+    if smoothing:
+        with np.errstate(divide="ignore", invalid="ignore"):
+            z = 10 ** (smooth_db(20 * np.log10(z), smoothing) / 20)
+    step = max(1, 96 // ppo_out)
+    idx = np.arange(0, len(GRID), step)
+    keep = idx[(GRID[idx] >= f_lo) & (GRID[idx] <= f_hi) & np.isfinite(z[idx])]
+    rows = ["frequency,ohm,phase_deg"]
+    for i in keep:
+        ph = z_phase_deg[i] if z_phase_deg is not None else np.nan
+        rows.append(f"{GRID[i]:.3f},{z[i]:.4f}," + ("" if not np.isfinite(ph) else f"{ph:.3f}"))
+    Path(path).write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+
+def export_spatial_csv(path: str | Path, crosstalk_l: np.ndarray | None,
+                       crosstalk_r: np.ndarray | None, match_db: np.ndarray | None,
+                       match_phase_deg: np.ndarray | None, ild_db: np.ndarray | None,
+                       itd_ms: np.ndarray | None, smoothing: int = 0, ppo_out: int = 48,
+                       f_lo: float = 10, f_hi: float = 24000) -> None:
+    """Two-ear spatial metrics as one CSV (one column per metric)."""
+    def arr(v):
+        return np.full(GRID.shape, np.nan) if v is None else np.asarray(v, dtype=float)
+
+    def sm_db(v):
+        v = arr(v)
+        return smooth_db(v, smoothing) if smoothing else v
+
+    def sm_lin(v):
+        v = arr(v)
+        return smooth_linear(v, smoothing) if smoothing else v
+
+    cols = [sm_db(crosstalk_l), sm_db(crosstalk_r), sm_db(match_db),
+            sm_lin(match_phase_deg), sm_db(ild_db), sm_lin(itd_ms)]
+    valid = np.zeros(GRID.shape, dtype=bool)
+    for c in cols:
+        valid |= np.isfinite(c)
+    step = max(1, 96 // ppo_out)
+    idx = np.arange(0, len(GRID), step)
+    idx = idx[(GRID[idx] >= f_lo) & (GRID[idx] <= f_hi) & valid[idx]]
+    rows = ["frequency,crosstalk_L_dB,crosstalk_R_dB,match_dB,match_phase_deg,ILD_dB,ITD_ms"]
+    for i in idx:
+        vals = ["" if not np.isfinite(c[i]) else f"{c[i]:.4f}" for c in cols]
+        rows.append(f"{GRID[i]:.3f}," + ",".join(vals))
     Path(path).write_text("\n".join(rows) + "\n", encoding="utf-8")
 
 

@@ -3,11 +3,17 @@ from scipy import signal as ss
 
 from iem_measure.audio.backend import AudioConfig, TestSignal
 from iem_measure.audio.simulated import SimulatedBackend, VirtualIEM, _peaking
-from iem_measure.dsp.analysis import WindowConfig, analyze, thd_ratio
+from iem_measure.dsp.analysis import WindowConfig, analyze, group_delay_ms, thd_ratio
 from iem_measure.dsp.curves import average_db, normalization_offset, smooth_db
 from iem_measure.dsp.grid import GRID, bins_to_points, curve_to_grid, value_at
+from iem_measure.dsp.impedance import impedance_from_transfer
+from iem_measure.dsp.room import analyze_room
+from iem_measure.dsp.spatial import pair_transfer, phase_difference_deg
 from iem_measure.dsp.sweep import SweepConfig, build_playback, deconvolve, synced_sweep
-from iem_measure.measure import Calibration, MeasureRequest, run_measurement
+from iem_measure.dsp.transient import analyze_transient
+from iem_measure.measure import (Calibration, ImpedanceRequest, MeasureRequest, SpatialRequest,
+                                 run_impedance_measurement, run_measurement,
+                                 run_spatial_measurement)
 
 FS = 48000
 
@@ -149,6 +155,136 @@ def test_loopback_reference_removes_latency_dependence():
                          window=WindowConfig(), calib=Calibration(), channel="R")
     res = run_measurement(be, req)
     assert res.trace.meta["delay_ms"] < 0.5  # acoustic path only (virtual = 0)
+
+
+def test_impedance_from_transfer_roundtrip():
+    r = 100.0
+    z = np.array([16 + 0j, 30 + 20j, 12 - 5j, 60 + 0j])
+    mag, ph = impedance_from_transfer(z / (z + r), r)
+    assert np.allclose(mag, np.abs(z), rtol=1e-9)
+    assert np.allclose(ph, np.rad2deg(np.angle(z)), atol=1e-9)
+
+
+def test_simulated_impedance_measurement():
+    be = SimulatedBackend(seed=0)
+    audio = AudioConfig(samplerate=FS, ref_enabled=True, ref_channel=2)
+    req = ImpedanceRequest(audio=audio, sweep=SweepConfig(duration=1.0, gap=0.5),
+                           window=WindowConfig(), channel="L", series_ohm=100.0, name="z")
+    res = run_impedance_measurement(be, req)
+    tr = res.trace
+    band = (GRID >= 30) & (GRID <= 18000)
+    z_true = VirtualIEM(FS, 0).impedance(GRID[band])
+    rel = np.abs(tr.impedance[band] - np.abs(z_true)) / np.abs(z_true)
+    assert np.nanmax(rel) < 0.01, np.nanmax(rel)
+    ph_err = np.abs(np.rad2deg(np.angle(np.exp(
+        1j * np.deg2rad(tr.z_phase_deg[band] - np.rad2deg(np.angle(z_true)))))))
+    assert np.nanmedian(ph_err) < 1.0, np.nanmedian(ph_err)
+    assert np.isfinite(tr.impedance).sum() > 0.8 * band.sum()
+    assert tr.meta["series_ohm"] == 100.0 and tr.meta["quantity"] == "impedance"
+    assert not res.warnings, res.warnings
+
+
+def test_room_rt60_clarity_and_spectrogram():
+    fs = 48000
+    tau = 0.2
+    m = int(4.0 * fs)  # 20 time constants: the tail is fully captured
+    t = np.arange(m) / fs
+    rng = np.random.default_rng(7)
+    h = np.zeros(2 * m)  # trace layout: causal half + zero half
+    h[0] = 5.0
+    h[1:m] = rng.standard_normal(m - 1) * np.exp(-t[1:] / tau)
+
+    ra = analyze_room(h, fs)
+    rt = 60.0 * tau / (20.0 / np.log(10.0))  # energy decay of exp(-t/tau)
+    assert abs(ra.broadband.rt60 - rt) / rt < 0.05, (ra.broadband.rt60, rt)
+    assert ra.bands and all(abs(d.rt60 - rt) / rt < 0.1 for d in ra.bands.values())
+    x = 2 * 0.05 / tau
+    assert abs(ra.broadband.c50 - 10 * np.log10(np.exp(x) - 1)) < 0.2
+    x = 2 * 0.08 / tau
+    assert abs(ra.broadband.c80 - 10 * np.log10(np.exp(x) - 1)) < 0.2
+    assert abs(ra.broadband.d50 - (1 - np.exp(-2 * 0.05 / tau))) < 0.02
+    assert len(ra.broadband.time_ms) > len(h) // 2 * 0.9
+    assert ra.spec_db.ndim == 2 and ra.spec_db.shape[1] > 20
+    assert ra.spec_db.max() <= 0.0 and ra.spec_freq[-1] <= 20000.0
+
+
+def test_room_silence_is_safe():
+    ra = analyze_room(np.zeros(96000), 48000)
+    assert not np.isfinite(ra.broadband.rt60)
+    assert not np.isfinite(ra.broadband.c50)
+    assert ra.spec_db.size == 0 or np.isfinite(ra.spec_db).all()
+
+
+def test_pair_transfer_preserves_interaural_delay():
+    fs = 48000
+    n = 96000
+    h1 = np.zeros(2 * n)
+    h1[100] = 1.0
+    h2 = np.zeros(2 * n)
+    h2[130] = 1.0  # right ear 30 samples (= 0.625 ms) later
+    (mag1, ph1), (mag2, ph2) = pair_transfer(h1, h2, fs, 10, 22000, WindowConfig())
+    band = (GRID >= 100) & (GRID <= 5000)
+    assert np.nanmax(np.abs(mag1[band] - mag2[band])) < 1e-6
+    itd = group_delay_ms(phase_difference_deg(ph1, ph2))
+    assert abs(np.median(itd[band]) - (-30 / fs * 1e3)) < 1e-3
+
+
+def test_simulated_spatial_measurement():
+    be = SimulatedBackend(seed=0)
+    audio = AudioConfig(samplerate=FS, ref_enabled=True, ref_channel=2,
+                        out_left=1, out_right=2)
+    req = SpatialRequest(audio, SweepConfig(duration=1.0, gap=0.5), WindowConfig(), name="sp")
+    res = run_spatial_measurement(be, req)
+    t = res.trace
+    band = (GRID >= 100) & (GRID <= 10000)
+    assert abs(np.nanmedian(t.crosstalk_l[band]) + 30.0) < 1.0
+    assert abs(np.nanmedian(t.crosstalk_r[band]) + 30.0) < 1.0
+    assert abs(np.nanmedian(t.match_db[band])) < 1.0
+    assert abs(np.nanmedian(t.ild_db[band])) < 1.0
+    itd_band = (GRID >= 300) & (GRID <= 3000)
+    assert abs(np.nanmedian(t.itd_ms[itd_band])) < 0.05
+    assert t.meta["quantity"] == "spatial" and t.meta["channel"] == "LR"
+    assert not res.warnings, res.warnings
+
+
+def test_simulated_spatial_single_sides():
+    be = SimulatedBackend(seed=1)
+    audio = AudioConfig(samplerate=FS, ref_enabled=True, ref_channel=2,
+                        out_left=1, out_right=2)
+    band = (GRID >= 100) & (GRID <= 10000)
+    left = run_spatial_measurement(
+        be, SpatialRequest(audio, SweepConfig(duration=1.0, gap=0.5), WindowConfig(),
+                           sides="L")).trace
+    assert left.crosstalk_l is not None and left.crosstalk_r is None
+    assert left.match_db is None and left.match_phase_deg is None
+    assert left.ild_db is None and left.itd_ms is None
+    assert abs(np.nanmedian(left.crosstalk_l[band]) + 30.0) < 1.0
+    assert left.meta["sides"] == "L" and left.meta["channel"] == "L"
+
+    right = run_spatial_measurement(
+        be, SpatialRequest(audio, SweepConfig(duration=1.0, gap=0.5), WindowConfig(),
+                           sides="R")).trace
+    assert right.crosstalk_r is not None and right.crosstalk_l is None
+    assert right.match_db is None and right.ild_db is None and right.itd_ms is None
+    assert abs(np.nanmedian(right.crosstalk_r[band]) + 30.0) < 1.0
+    assert right.meta["sides"] == "R"
+
+
+def test_transient_analysis_step_and_csd():
+    fs = 48000
+    tau = 0.002
+    n = int(0.05 * fs)
+    t = np.arange(n) / fs
+    h = np.cos(2 * np.pi * 1000 * t) * np.exp(-t / tau)  # 1 kHz ringing decay
+    ra = analyze_transient(h, fs, peak=0, post_ms=20.0)
+    assert abs(np.nanmax(ra.step) - 1.0) < 1e-9
+    assert 0 <= ra.rise_ms < 1.0
+    assert 0 <= ra.peak_ms < 1.0
+    assert abs(ra.decay20_ms - 2.302585 * tau * 1e3) < 1.0
+    assert abs(ra.decay40_ms - 4.60517 * tau * 1e3) < 1.0
+    assert ra.spec_db.ndim == 2 and ra.spec_db.shape[1] > 5
+    assert ra.spec_time_ms[0] < 0 < ra.spec_time_ms[-1]
+    assert ra.spec_db.max() <= 0.0
 
 
 def test_spl_offset_and_calibration_applied():

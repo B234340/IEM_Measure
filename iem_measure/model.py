@@ -37,6 +37,14 @@ class Trace:
     ir: np.ndarray | None = None              # raw deconvolved IR (float32)
     fs: int | None = None
     cal_db: np.ndarray | None = None          # calibration subtracted (on GRID)
+    impedance: np.ndarray | None = None       # |Z| on GRID [ohm] (impedance traces)
+    z_phase_deg: np.ndarray | None = None     # impedance phase on GRID [deg]
+    crosstalk_l: np.ndarray | None = None     # R-ear level from L drive, re L ear [dB]
+    crosstalk_r: np.ndarray | None = None     # L-ear level from R drive, re R ear [dB]
+    match_db: np.ndarray | None = None        # L (L drive) − R (R drive) level [dB]
+    match_phase_deg: np.ndarray | None = None # same, peak-aligned [deg]
+    ild_db: np.ndarray | None = None          # center drive L − R level [dB]
+    itd_ms: np.ndarray | None = None          # center drive L − R group delay [ms]
     meta: dict = field(default_factory=dict)
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
 
@@ -44,11 +52,20 @@ class Trace:
     def channel(self) -> str:
         return self.meta.get("channel", "")
 
+    @property
+    def is_impedance(self) -> bool:
+        return self.impedance is not None
+
+    @property
+    def is_spatial(self) -> bool:
+        return self.crosstalk_l is not None or self.crosstalk_r is not None
+
     def display_mag(self) -> np.ndarray:
         return self.mag_db + self.offset_db
 
 
-_ARRAYS = ("mag_db", "phase_deg", "ir", "cal_db")
+_ARRAYS = ("mag_db", "phase_deg", "ir", "cal_db", "impedance", "z_phase_deg",
+           "crosstalk_l", "crosstalk_r", "match_db", "match_phase_deg", "ild_db", "itd_ms")
 
 
 def save_project(path: str | Path, traces: list[Trace], view: dict | None = None) -> None:
@@ -87,6 +104,10 @@ def load_project(path: str | Path) -> tuple[list[Trace], dict]:
                 phase_deg=arrs.get("phase_deg"), distortion=dist, color=e.get("color", PALETTE[0]),
                 visible=e.get("visible", True), offset_db=e.get("offset_db", 0.0),
                 ir=arrs.get("ir"), fs=e.get("fs"), cal_db=arrs.get("cal_db"),
+                impedance=arrs.get("impedance"), z_phase_deg=arrs.get("z_phase_deg"),
+                crosstalk_l=arrs.get("crosstalk_l"), crosstalk_r=arrs.get("crosstalk_r"),
+                match_db=arrs.get("match_db"), match_phase_deg=arrs.get("match_phase_deg"),
+                ild_db=arrs.get("ild_db"), itd_ms=arrs.get("itd_ms"),
                 meta=e.get("meta", {}), id=e["id"]))
     return traces, meta.get("view", {})
 

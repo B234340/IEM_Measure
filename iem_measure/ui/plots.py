@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QPointF, Qt
+from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QLabel
 
@@ -228,5 +228,182 @@ class IRPlot(_Plot):
         self._vline.show()
         unit = " dB" if self.etc else ""
         self._readout.setText(f"<b>{p.x():.3f} ms</b><br>{v:.4g}{unit}")
+        self._readout.adjustSize()
+        self._readout.show()
+
+
+class DecayPlot(_Plot):
+    """Energy decay curve (Schroeder) with level in dB vs time in ms."""
+
+    def __init__(self, theme: Theme, parent=None):
+        super().__init__(theme, parent)
+        pi = self.getPlotItem()
+        pi.setLabel("bottom", "時間 [ms]")
+        pi.setLabel("left", "レベル [dB]")
+        self.setYRange(-65, 5, padding=0)
+        self._guides = []
+        for level in (-5.0, -25.0, -35.0):
+            ln = pg.InfiniteLine(angle=0, pos=level, movable=False,
+                                 pen=pg.mkPen(QColor(theme.muted), width=1, style=Qt.DotLine))
+            self.addItem(ln, ignoreBounds=True)
+            self._guides.append(ln)
+
+    def apply_theme(self, theme: Theme) -> None:
+        super().apply_theme(theme)
+        for ln in getattr(self, "_guides", []):
+            ln.setPen(pg.mkPen(QColor(theme.muted), width=1, style=Qt.DotLine))
+
+    def set_curves(self, specs: list[CurveSpec]) -> None:
+        self._clear_curves()
+        self._specs = specs
+        xmax = 100.0
+        for s in specs:
+            pen = pg.mkPen(QColor(s.color), width=s.width,
+                           style=Qt.DashLine if s.dashed else Qt.SolidLine)
+            self._items.append(self.plot(s.freqs, s.values, pen=pen, connect="finite", name=s.name))
+            if len(s.freqs):
+                xmax = max(xmax, float(np.nanmax(s.freqs)))
+        self.setXRange(0, xmax, padding=0)
+
+    def clear_curves(self) -> None:
+        self._clear_curves()
+        self._specs = []
+
+    def _on_mouse(self, pos: QPointF):
+        if not self._specs or not self.sceneBoundingRect().contains(pos):
+            return
+        p = self.getPlotItem().vb.mapSceneToView(pos)
+        if p.x() < 0:
+            return
+        self._vline.setPos(p.x())
+        self._vline.show()
+        rows = [f"<b>{p.x():.1f} ms</b>  ({p.y():.1f} dB)"]
+        for s in self._specs[:4]:
+            ok = np.isfinite(s.values)
+            if not ok.any() or p.x() < s.freqs[ok][0] or p.x() > s.freqs[ok][-1]:
+                continue
+            v = float(np.interp(p.x(), s.freqs[ok], s.values[ok]))
+            rows.append(f"<span style='color:{s.color}'>■</span> {s.name}: {v:.1f} {s.unit}")
+        self._readout.setText("<br>".join(rows))
+        self._readout.adjustSize()
+        self._readout.show()
+
+
+class TransientPlot(_Plot):
+    """Normalized step response [%] versus time [ms]."""
+
+    def __init__(self, theme: Theme, parent=None):
+        super().__init__(theme, parent)
+        pi = self.getPlotItem()
+        pi.setLabel("bottom", "時間 [ms]")
+        pi.setLabel("left", "ステップ応答 [%]")
+        self.setYRange(-20, 125, padding=0)
+
+    def set_curves(self, specs: list[CurveSpec]) -> None:
+        self._clear_curves()
+        self._specs = specs
+        xmin, xmax = np.inf, -np.inf
+        for s in specs:
+            pen = pg.mkPen(QColor(s.color), width=s.width,
+                           style=Qt.DashLine if s.dashed else Qt.SolidLine)
+            self._items.append(self.plot(s.freqs, s.values, pen=pen, connect="finite", name=s.name))
+            if len(s.freqs):
+                xmin = min(xmin, float(np.nanmin(s.freqs)))
+                xmax = max(xmax, float(np.nanmax(s.freqs)))
+        if np.isfinite(xmin) and np.isfinite(xmax) and xmax > xmin:
+            self.setXRange(xmin, xmax, padding=0)
+        else:
+            self.setXRange(-1.0, 20.0, padding=0)
+
+    def clear_curves(self) -> None:
+        self._clear_curves()
+        self._specs = []
+
+    def _on_mouse(self, pos: QPointF):
+        if not self._specs or not self.sceneBoundingRect().contains(pos):
+            return
+        p = self.getPlotItem().vb.mapSceneToView(pos)
+        self._vline.setPos(p.x())
+        self._vline.show()
+        rows = [f"<b>{p.x():.2f} ms</b>"]
+        for s in self._specs[:4]:
+            ok = np.isfinite(s.values)
+            if not ok.any() or p.x() < s.freqs[ok][0] or p.x() > s.freqs[ok][-1]:
+                continue
+            v = float(np.interp(p.x(), s.freqs[ok], s.values[ok]))
+            rows.append(f"<span style='color:{s.color}'>■</span> {s.name}: {v:.1f} {s.unit}")
+        self._readout.setText("<br>".join(rows))
+        self._readout.adjustSize()
+        self._readout.show()
+
+
+class SpectrogramPlot(_Plot):
+    """Log-frequency heat map of a spectrogram (0 dB = full scale)."""
+
+    ROWS = 256
+    LEVELS = (-80.0, 0.0)
+
+    def __init__(self, theme: Theme, parent=None):
+        super().__init__(theme, parent)
+        pi = self.getPlotItem()
+        ticks = [[(np.log10(f), fmt_freq(f)) for f in _MAJOR],
+                 [(np.log10(f), "") for f in _MINOR]]
+        pi.getAxis("left").setTicks(ticks)
+        pi.setLabel("bottom", "時間 [ms]")
+        pi.setLabel("left", "周波数 [Hz]")
+        self._img = pg.ImageItem(axisOrder="row-major")
+        self._img.setColorMap(pg.colormap.get("inferno"))
+        self.addItem(self._img, ignoreBounds=True)
+        self._t = np.array([])
+        self._fy = np.array([])
+        self._rows = np.zeros((0, 0))
+
+    def set_image(self, time_ms: np.ndarray, freqs: np.ndarray, db: np.ndarray) -> None:
+        if len(time_ms) < 2 or len(freqs) < 2 or db.size == 0:
+            self.clear()
+            return
+        if self._img.scene() is None:  # ImageItem.clear() detaches the item
+            self.addItem(self._img, ignoreBounds=True)
+        fmin = max(float(freqs[0]), 20.0)
+        fmax = min(float(freqs[-1]), 20000.0)
+        if fmax <= fmin * 1.01:
+            self.clear()
+            return
+        fy = 10 ** np.linspace(np.log10(fmin), np.log10(fmax), self.ROWS)
+        lf = np.log10(np.maximum(np.asarray(freqs, dtype=float), 1e-6))
+        rows = np.empty((self.ROWS, len(time_ms)))
+        for k in range(len(time_ms)):
+            rows[:, k] = np.interp(np.log10(fy), lf, db[:, k])
+        self._t, self._fy, self._rows = np.asarray(time_ms), fy, rows
+        self._img.setImage(rows, autoLevels=False, levels=self.LEVELS)
+        self._img.show()
+        t0, t1 = float(time_ms[0]), float(time_ms[-1])
+        self._img.setRect(QRectF(t0, np.log10(fmin), max(t1 - t0, 1e-6),
+                                 np.log10(fmax) - np.log10(fmin)))
+        self.setXRange(t0, t1, padding=0)
+        self.setYRange(np.log10(fmin), np.log10(fmax), padding=0)
+
+    def clear(self) -> None:
+        # NB: ImageItem.clear() detaches the item from the ViewBox, so replace
+        # the image with a hidden 1x1 placeholder instead of calling it.
+        self._img.setImage(np.zeros((1, 1)), autoLevels=False, levels=self.LEVELS)
+        self._img.hide()
+        self._t = np.array([])
+        self._fy = np.array([])
+        self._rows = np.zeros((0, 0))
+
+    def _on_mouse(self, pos: QPointF):
+        if self._rows.size == 0 or not self.sceneBoundingRect().contains(pos):
+            return
+        p = self.getPlotItem().vb.mapSceneToView(pos)
+        t = p.x()
+        if t < self._t[0] or t > self._t[-1]:
+            return
+        it = int(np.clip(np.searchsorted(self._t, t), 0, len(self._t) - 1))
+        ir = int(np.clip(np.searchsorted(np.log10(self._fy), p.y()), 0, len(self._fy) - 1))
+        self._vline.setPos(t)
+        self._vline.show()
+        self._readout.setText(f"<b>{self._t[it]:.1f} ms</b>  {fmt_freq_long(self._fy[ir])}"
+                              f"<br>{self._rows[ir, it]:.1f} dB")
         self._readout.adjustSize()
         self._readout.show()
