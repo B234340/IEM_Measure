@@ -190,15 +190,31 @@ class SoundDeviceBackend:
         return e
 
     # -- measurement -------------------------------------------------------
-    def playrec(self, signal: np.ndarray, cfg: AudioConfig, out_channel: int,
-                in_channels: list[int]) -> np.ndarray:
+    def playrec(self, signal: np.ndarray, cfg: AudioConfig,
+                out_channel: int | list[int] | tuple[int, ...], in_channels: list[int],
+                series_ohm: float | None = None, ear_mode: bool = False) -> np.ndarray:
+        """Play ``signal`` and record ``in_channels``.
+
+        ``signal`` may be 1-D (one output channel) or 2-D with one column per
+        entry of ``out_channel``.  ``series_ohm``/``ear_mode`` are only used by
+        :class:`SimulatedBackend`; real hardware measured the signals itself.
+        """
         sd = self.sd
         in_dev, out_dev = self._resolve(cfg)
-        data = np.ascontiguousarray(signal, dtype=np.float32)[:, None]
+        data = np.asarray(signal, dtype=np.float32)
+        if data.ndim == 1:
+            data = data[:, None]
+            out_map = [int(out_channel)]
+        else:
+            out_map = (list(out_channel) if isinstance(out_channel, (list, tuple))
+                       else [int(out_channel)] * data.shape[1])
+            if len(out_map) != data.shape[1]:
+                raise ValueError("出力チャンネル数と信号の列数が一致しません")
+        data = np.ascontiguousarray(data)
         try:
             with self._lock:
                 rec = sd.playrec(data, samplerate=cfg.samplerate, device=(in_dev, out_dev),
-                                 input_mapping=list(in_channels), output_mapping=[out_channel],
+                                 input_mapping=list(in_channels), output_mapping=out_map,
                                  dtype="float32", extra_settings=self._extra(cfg), blocking=True)
         except Exception as e:
             raise self._friendly(e, cfg) from e

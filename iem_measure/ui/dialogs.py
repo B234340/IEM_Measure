@@ -54,7 +54,7 @@ class AudioSettingsDialog(QDialog):
         row = QHBoxLayout()
         self.ref_on = QCheckBox("ループバック基準を使う")
         self.ref_on.setToolTip("出力をそのまま入力へ戻した信号で割り算します。\n"
-                               "インターフェースの特性と遅延の揺らぎが除去されます。")
+                               "空間特性測定では、この入力を右耳マイクとして使います。")
         self.ref_ch = QSpinBox(minimum=1, maximum=64)
         row.addWidget(self.ref_on)
         row.addWidget(QLabel("入力 ch"))

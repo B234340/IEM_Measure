@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import numpy as np
+from scipy import fft as sfft
 from scipy import signal as ss
 
 from .backend import AudioConfig, DeviceInfo, LevelMonitor, SIM_HOSTAPI, TestSignal, _db
@@ -40,6 +41,7 @@ class VirtualIEM:
     def __init__(self, fs: int, variant: int = 0):
         d = 0.6 * variant  # small L/R mismatch
         self.fs = fs
+        self.variant = variant
         self.sections = [
             _shelf(120, 7.0 + d, fs, high=False),
             _peaking(2800 + 120 * variant, 9.0 - d, 1.3, fs),
@@ -60,9 +62,30 @@ class VirtualIEM:
             y = ss.lfilter(b, a, y)
         return self.gain * y
 
+    def impedance(self, freqs: np.ndarray) -> np.ndarray:
+        """Electrical impedance [ohm]: R_dc + parallel RLC resonance + voice-coil L.
+
+        The parallel resonance around 60 Hz gives the usual bass impedance
+        peak; the series inductance makes |Z| rise slightly at high frequencies.
+        """
+        f = np.asarray(freqs, dtype=float)
+        w0 = 2 * np.pi * (62.0 * (1 + 0.04 * self.variant))
+        r_dc = 15.0 + 0.8 * self.variant
+        r_p = 55.0 - 3.0 * self.variant
+        q = 2.6
+        l_par = r_p / (w0 * q)
+        c_par = 1.0 / (w0 * w0 * l_par)
+        s = 1j * 2 * np.pi * f
+        with np.errstate(divide="ignore", invalid="ignore"):
+            z_par = 1.0 / (1.0 / r_p + 1.0 / (s * l_par) + s * c_par)
+        z = r_dc + z_par + s * 18e-6
+        z[f <= 0] = r_dc
+        return z
+
 
 class SimulatedBackend:
     name = "simulated"
+    EAR_CROSSTALK_DB = -30.0
 
     def __init__(self, latency: int = 1789, noise_dbfs: float = -100.0, seed: int | None = None):
         self.latency = latency
@@ -89,21 +112,75 @@ class SimulatedBackend:
             self._iems[key] = VirtualIEM(fs, variant=0 if ch == 1 else 1)
         return self._iems[key]
 
-    def playrec(self, signal: np.ndarray, cfg: AudioConfig, out_channel: int,
-                in_channels: list[int]) -> np.ndarray:
+    def playrec(self, signal: np.ndarray, cfg: AudioConfig,
+                out_channel: int | list[int] | tuple[int, ...], in_channels: list[int],
+                series_ohm: float | None = None, ear_mode: bool = False) -> np.ndarray:
         fs = cfg.samplerate
-        n = len(signal)
-        delayed = np.concatenate([np.zeros(self.latency), signal])[:n]
+        data = np.asarray(signal, dtype=float)
+        if data.ndim == 1:
+            cols, outs = [data], [int(out_channel)]
+        else:
+            cols = [data[:, i] for i in range(data.shape[1])]
+            outs = (list(out_channel) if isinstance(out_channel, (list, tuple))
+                    else [int(out_channel)] * len(cols))
+        n = len(cols[0])
+        delayed = [np.concatenate([np.zeros(self.latency), c])[:n] for c in cols]
         out = np.zeros((n, len(in_channels)))
-        for j, ch in enumerate(in_channels):
-            if ch == cfg.mic_channel and out_channel in (1, 2):
-                y = self._iem(fs, out_channel).process(delayed)
-            elif cfg.ref_enabled and ch == cfg.ref_channel:
-                y = delayed.copy()
-            else:
-                y = np.zeros(n)
-            out[:, j] = y + self.noise * self.rng.standard_normal(n)
+
+        if series_ohm is not None:
+            # Impedance mode: the source drives R + Z, so the load-side input
+            # sees V * Z / (Z + R) and the reference input sees the source.
+            d = delayed[0]
+            load = self._load_voltage(d, fs, self._iem(fs, outs[0]), series_ohm)
+            for j, ch in enumerate(in_channels):
+                out[:, j] = load if ch == cfg.mic_channel else d.copy() if ch == cfg.ref_channel \
+                    else np.zeros(n)
+        elif ear_mode:
+            # Spatial mode: mic_channel = left ear, ref_channel = right ear.
+            # Each driver also leaks into the opposite ear at -30 dB.
+            left = np.zeros(n)
+            right = np.zeros(n)
+            ct = 10 ** (self.EAR_CROSSTALK_DB / 20.0)
+            for ch, d in zip(outs, delayed):
+                if ch == cfg.out_left:
+                    y = self._iem(fs, ch).process(d)
+                    left += y
+                    right += ct * y
+                elif ch == cfg.out_right:
+                    y = self._iem(fs, ch).process(d)
+                    right += y
+                    left += ct * y
+            for j, ch in enumerate(in_channels):
+                out[:, j] = left if ch == cfg.mic_channel else right if ch == cfg.ref_channel \
+                    else np.zeros(n)
+        else:
+            mic = np.zeros(n)
+            for ch, d in zip(outs, delayed):
+                if ch in (cfg.out_left, cfg.out_right):
+                    mic += self._iem(fs, ch).process(d)
+            ref = np.sum(delayed, axis=0) if cfg.ref_enabled else np.zeros(n)
+            for j, ch in enumerate(in_channels):
+                if ch == cfg.mic_channel:
+                    out[:, j] = mic
+                elif cfg.ref_enabled and ch == cfg.ref_channel:
+                    out[:, j] = ref
+                else:
+                    out[:, j] = np.zeros(n)
+
+        for j in range(out.shape[1]):
+            out[:, j] += self.noise * self.rng.standard_normal(n)
         return np.clip(out, -1, 1)
+
+    @staticmethod
+    def _load_voltage(x: np.ndarray, fs: int, iem: VirtualIEM,
+                      series_ohm: float) -> np.ndarray:
+        """Voltage across the IEM when driven through ``series_ohm``."""
+        n = len(x)
+        N = sfft.next_fast_len(n)
+        f = sfft.rfftfreq(N, 1.0 / fs)
+        z = iem.impedance(f)
+        H = z / (z + series_ohm)
+        return sfft.irfft(sfft.rfft(x, N) * H, N)[:n]
 
     def record(self, seconds: float, cfg: AudioConfig, in_channels: list[int]) -> np.ndarray:
         """Simulates a 94 dB SPL calibrator at 1 kHz reading -20 dBFS."""
