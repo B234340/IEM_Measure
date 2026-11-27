@@ -2,9 +2,9 @@
 
 A calibration folder as delivered with an IEC 60318-4 (711) coupler, e.g.::
 
-    44600.mic                       1/3-octave response (freq, dB re 1 kHz)
-    44600_per24.mic                 1/24-octave response
-    coupler_information/44600.xls   serial, sensitivity [mV/Pa], resonance, conditions, date
+    12345.mic                       1/3-octave response (freq, dB re 1 kHz)
+    12345_per24.mic                 1/24-octave response
+    coupler_information/12345.xls   serial, sensitivity [mV/Pa], resonance, conditions, date
 
 :func:`find_calibration_set` picks the most detailed response file and the
 information sheet; :func:`read_coupler_info` reads the sheet (.xls via xlrd,

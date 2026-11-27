@@ -23,6 +23,14 @@ Windows をメインに、macOS / Linux でも動作します（Python + Qt）�
 
 ## 起動方法
 
+### 入手
+
+```sh
+git clone https://github.com/B234340/IEM_Measure.git
+```
+
+インストーラ / ポータブル版はリポジトリに含めていません。下記「インストーラの作成」で作成してください。
+
 ### Windows（インストーラ）
 
 `IEM_Measure-<バージョン>-setup.exe` を実行します。Python は不要です。
@@ -41,7 +49,7 @@ Windows をメインに、macOS / Linux でも動作します（Python + Qt）�
 ### Windows（ソースから実行）
 
 1. Python 3.10 以降をインストールします（<https://www.python.org/downloads/>）。
-2. このフォルダを **Windows 側のフォルダ**（例: `C:\Tools\IEM_Measure`）にコピーします。
+2. リポジトリを **Windows 側のフォルダ**（例: `C:\Tools\IEM_Measure`）に clone（またはコピー）します。
    WSL 上（`\\wsl.localhost\...`）のままでも動きますが、初回のセットアップが遅くなります。
 3. `run_windows.bat` をダブルクリックします。初回は `.venv` を作って必要なパッケージをインストールします（数分）。
 
@@ -94,7 +102,7 @@ macOS では初回にマイクへのアクセス許可を求められます。
 2. **レベル確認…**（Ctrl+L）: ピンクノイズを出しながら入力ゲインを調整します。測定時の入力ピークが -12〜-6 dBFS になるのが目安です。
 3. **校正…**（任意）
    - **校正フォルダを読み込む…**: カップラーに付属の校正データ一式のフォルダを選ぶと、まとめて設定します。
-     - 周波数特性ファイル（`.mic` など）は、最も細かいもの（例: 1/3 oct の `44600.mic` より 1/24 oct の `44600_per24.mic`）を自動で選択
+     - 周波数特性ファイル（`.mic` など）は、最も細かいもの（例: 1/3 oct の `12345.mic` より 1/24 oct の `12345_per24.mic`）を自動で選択
      - カップラー情報（`.xls` / `.xlsx`）からシリアル番号・感度 [mV/Pa]・共振周波数・校正日・校正条件を読み込み
    - マイク校正 / カップラー補正: 「周波数 [Hz]  dB」の 2 列テキスト（`.mic`、UMIK 等の校正ファイルもそのまま使えます）。
      値は 1 kHz を 0 dB として測定値から差し引かれます。
@@ -234,17 +242,25 @@ macOS では初回にマイクへのアクセス許可を求められます。
 ```sh
 python -m venv .venv && .venv/bin/pip install -r requirements.txt pytest
 QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest
+IEM_CAL_DIR=<校正フォルダ> .venv/bin/python -m pytest tests/test_calfiles.py   # 実際の校正データでの確認（任意）
 .venv/bin/python -m iem_measure --selftest   # シミュレーション測定を GUI 経由で実行して終了
 ```
 
 ```
 iem_measure/
   dsp/        grid.py (共通周波数グリッド) / sweep.py (スイープ・逆畳み込み) /
-              analysis.py (FR・位相・歪み) / curves.py (スムージング・正規化・平均)
-  audio/      backend.py (sounddevice / PortAudio) / simulated.py (仮想 IEM)
-  ui/         main_window.py / plots.py / trace_list.py / measure_panel.py / dialogs.py
+              analysis.py (FR・位相・歪み) / curves.py (スムージング・正規化・平均) /
+              impedance.py (インピーダンス) / spatial.py (クロストーク・L/R・ILD/ITD) /
+              transient.py (ステップ応答・CSD) / room.py (RT60・明瞭度・スペクトログラム)
+  audio/      backend.py (sounddevice / PortAudio) / simulated.py (仮想 IEM・デモ)
+  ui/         main_window.py / plots.py / trace_list.py / measure_panel.py / dialogs.py /
+              theme.py / worker.py / paths.py (設定・データの保存先、ポータブルモード)
   measure.py  測定手順 (UI 非依存)
   model.py    トレースとプロジェクト保存
   fileio.py   インポート / エクスポート
-tests/        DSP・ファイル・GUI のテスト
+  calfiles.py 校正フォルダ (.mic / カップラー情報 .xls) の読み込み
+  crash.py    crash.log の出力
+  app.py      起動・--selftest
+packaging/    make_icon.py / windows/ (build.py, iem_measure.spec, installer.iss, icon.ico)
+tests/        DSP・ファイル・校正・GUI のテスト
 ```
