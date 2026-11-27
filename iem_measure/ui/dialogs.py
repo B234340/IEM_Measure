@@ -373,7 +373,7 @@ class CalibrationDialog(QDialog):
         b.setToolTip("フォルダ内の校正データ (.mic など) とカップラー情報 (.xls) をまとめて読み込みます")
         b.clicked.connect(self._choose_folder)
         row.addWidget(b)
-        hint = QLabel("カップラーに付属の校正データ一式 (例: 44600.mic, coupler_information\\44600.xls) を選択")
+        hint = QLabel("カップラーに付属の校正データ一式 (例: 12345.mic, coupler_information\\12345.xls) を選択")
         hint.setObjectName("muted")
         hint.setWordWrap(True)
         row.addWidget(hint, 1)

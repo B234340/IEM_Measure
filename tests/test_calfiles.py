@@ -12,7 +12,9 @@ from iem_measure.dsp.grid import GRID, value_at
 from iem_measure.fileio import load_calibration
 from iem_measure.measure import Calibration
 
-REAL_DIR = Path(os.environ.get("IEM_CAL_DIR", "/home/dev/dev/dev/caliblation_files"))
+# Optional check against a real calibration folder: set IEM_CAL_DIR=<folder>
+_CAL_ENV = os.environ.get("IEM_CAL_DIR", "")
+REAL_DIR = Path(_CAL_ENV) if _CAL_ENV else None
 
 
 def _write_mic(path: Path, freqs, dbs):
@@ -94,7 +96,7 @@ def test_mic_cal_is_referenced_to_1khz():
     assert abs(value_at(tot, 10000) - 2.0) < 1e-9
 
 
-@pytest.mark.skipif(not REAL_DIR.exists(), reason="user calibration folder not present")
+@pytest.mark.skipif(REAL_DIR is None or not REAL_DIR.is_dir(), reason="IEM_CAL_DIR not set")
 def test_real_calibration_folder():
     cs = find_calibration_set(REAL_DIR)
     assert cs.response_path is not None and cs.response_points > 100
