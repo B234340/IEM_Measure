@@ -34,10 +34,12 @@ def _segment(h: np.ndarray, fs: int, peak: int, pre_ms: float, post_ms: float):
     n = len(h)
     pre = max(1, int(round(pre_ms * 1e-3 * fs)))
     post = max(8, int(round(post_ms * 1e-3 * fs)))
-    idx = (np.arange(-pre, post)) % n
-    seg = np.asarray(h[idx], dtype=float)
-    seg = seg - float(np.mean(seg[:pre]))  # remove any pre-peak offset
-    return seg, pre
+    idx = (peak + np.arange(-pre, post)) % n
+    # No offset removal: the deconvolved IR has no DC (the low-frequency band
+    # limit removes it), and the samples before the peak are band-limit
+    # pre-ringing, so their mean is not an offset.  Subtracting it would add a
+    # ramp to the step response and a floor to the envelope.
+    return np.asarray(h[idx], dtype=float), pre
 
 
 def _first_below(level_db: np.ndarray, t_ms: np.ndarray, start: int, level: float,
@@ -85,29 +87,32 @@ def analyze_transient(h: np.ndarray, fs: int, peak: int | None = None,
     a = long_pre - pre
     b = long_pre + post
     raw = long_seg[a:b]
-    step_seg = raw - float(np.mean(raw[:pre]))  # remove any pre-peak offset
+    step_seg = raw
     env_seg = step_seg
     if highpass_hz > 0:
         try:
             sos = ss.butter(4, highpass_hz, btype="highpass", fs=fs, output="sos")
-            filtered = ss.sosfiltfilt(sos, long_seg)[a:b]
-            env_seg = filtered - float(np.mean(filtered[:pre]))
+            env_seg = ss.sosfiltfilt(sos, long_seg)[a:b]
         except ValueError:
             env_seg = step_seg
     time_ms = (np.arange(len(step_seg)) - pre) / fs * 1e3
 
     step = np.cumsum(step_seg)
-    scale = float(np.max(step)) if len(step) else float("nan")
+    # Normalize along the polarity of the direct peak: an inverted driver keeps
+    # its negative step (-100 %) instead of being scaled by a tiny positive max.
+    polarity = -1.0 if len(step_seg) > pre and step_seg[pre] < 0 else 1.0
+    scale = float(np.max(polarity * step)) if len(step) else float("nan")
     if np.isfinite(scale) and scale > 0:
         step = step / scale
     else:
         step = np.full(step.shape, np.nan)
 
-    i_peak = int(np.argmax(step)) if np.isfinite(step).any() else 0
+    rel = polarity * step  # rises towards +1 for either polarity
+    i_peak = int(np.argmax(rel)) if np.isfinite(rel).any() else 0
     rise = float("nan")
-    if np.isfinite(step).any():
-        i10 = np.flatnonzero(step >= 0.1 * step[i_peak])
-        i90 = np.flatnonzero(step >= 0.9 * step[i_peak])
+    if np.isfinite(rel).any():
+        i10 = np.flatnonzero(rel >= 0.1)
+        i90 = np.flatnonzero(rel >= 0.9)
         if len(i10) and len(i90):
             rise = max(0.0, float(time_ms[i90[0]] - time_ms[i10[0]]))
     peak_ms = float(time_ms[i_peak]) if np.isfinite(step).any() else float("nan")

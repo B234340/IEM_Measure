@@ -287,6 +287,70 @@ def test_transient_analysis_step_and_csd():
     assert ra.spec_db.max() <= 0.0
 
 
+def _ringing_ir(fs=48000, n=int(0.2 * 48000), tau=0.002):
+    t = np.arange(n) / fs
+    return np.cos(2 * np.pi * 1000 * t) * np.exp(-t / tau)
+
+
+def test_transient_uses_peak_position():
+    """A measured IR has its peak after the latency, not at index 0."""
+    fs = 48000
+    h0 = _ringing_ir(fs)
+    delay = 1789
+    hd = np.roll(h0, delay)
+    a = analyze_transient(h0, fs, peak=0, post_ms=20.0)
+    b = analyze_transient(hd, fs, peak=delay, post_ms=20.0)
+    c = analyze_transient(hd, fs, post_ms=20.0)  # peak found automatically
+    for r in (b, c):
+        assert np.allclose(r.step, a.step, atol=1e-9)
+        assert abs(r.rise_ms - a.rise_ms) < 1e-9 and abs(r.peak_ms - a.peak_ms) < 1e-9
+        assert abs(r.decay20_ms - a.decay20_ms) < 1e-9
+        assert np.allclose(r.spec_db, a.spec_db, atol=1e-6)
+    # the CSD is loudest in the frame that contains the direct sound
+    j = np.unravel_index(np.argmax(b.spec_db), b.spec_db.shape)[1]
+    assert b.spec_time_ms[j] <= 0.0
+
+
+def test_transient_inverted_polarity():
+    fs = 48000
+    h = np.roll(_ringing_ir(fs), 500)
+    a = analyze_transient(h, fs, peak=500, post_ms=20.0)
+    b = analyze_transient(-h, fs, peak=500, post_ms=20.0)
+    assert abs(np.nanmin(b.step) + 1.0) < 1e-9  # negative step, -100 %
+    assert np.allclose(b.step, -a.step, atol=1e-9)
+    assert abs(b.rise_ms - a.rise_ms) < 1e-9 and abs(b.peak_ms - a.peak_ms) < 1e-9
+
+
+def test_transient_ignores_pre_ringing():
+    """Band-limit pre-ringing before the peak must not tilt the step or floor the envelope."""
+    fs = 48000
+    peak = 1000
+    h = np.roll(_ringing_ir(fs), peak)
+    pre = 0.03 * (-1.0) ** np.arange(48)  # Nyquist pre-ringing, odd net sum
+    pre[-1] += 0.01
+    hp = h.copy()
+    hp[peak - 48:peak] += pre
+    a = analyze_transient(h, fs, peak=peak, post_ms=20.0)
+    b = analyze_transient(hp, fs, peak=peak, post_ms=20.0)
+    after = a.time_ms >= 0
+    assert np.nanmax(np.abs(b.step[after] - a.step[after])) < 0.02
+    assert np.isfinite(b.decay40_ms) and abs(b.decay40_ms - a.decay40_ms) < 0.5
+
+
+def test_transient_on_simulated_measurement():
+    be = SimulatedBackend(seed=0)
+    tr = run_measurement(be, MeasureRequest(AudioConfig(samplerate=FS), SweepConfig(duration=1.0, gap=0.5),
+                                            WindowConfig(), Calibration())).trace
+    peak = int(tr.meta["peak_index"])
+    assert peak > 100  # latency: the peak is far from index 0
+    for post in (5.0, 20.0, 50.0):
+        ra = analyze_transient(tr.ir.astype(float), tr.fs, peak=peak, post_ms=post)
+        assert 0 < ra.rise_ms < 0.5 and 0 <= ra.peak_ms < 0.5
+        assert 0 < ra.decay20_ms < ra.decay40_ms < 5.0
+        j = np.unravel_index(np.argmax(ra.spec_db), ra.spec_db.shape)[1]
+        assert ra.spec_time_ms[j] <= 0.0
+
+
 def test_spl_offset_and_calibration_applied():
     be = SimulatedBackend(seed=0)
     audio = AudioConfig(samplerate=FS)
