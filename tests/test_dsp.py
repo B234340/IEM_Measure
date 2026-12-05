@@ -371,3 +371,56 @@ def test_pink_test_signal_level():
     x = np.concatenate([g.block(4800) for _ in range(20)])
     rms_sine_ref = 20 * np.log10(np.sqrt(2 * np.mean(x ** 2)))
     assert -27 < rms_sine_ref < -21  # ~12 dB below the sine level
+
+
+def test_auto_level_reaches_target():
+    from iem_measure.audio.backend import AudioConfig
+    from iem_measure.audio.simulated import SimulatedBackend
+    from iem_measure.measure import auto_level
+    sim = SimulatedBackend()
+    cfg = AudioConfig()
+    res = auto_level(sim, cfg, "L", start_dbfs=-50.0, target_peak_dbfs=-9.0)
+    assert res.converged, res.note
+    assert abs(res.peak_dbfs - (-9.0)) <= 1.0
+    assert res.level_dbfs <= -3.0
+
+
+def test_auto_level_detects_no_signal():
+    import numpy as np
+    from iem_measure.audio.backend import AudioConfig
+    from iem_measure.measure import auto_level
+
+    class Deaf:
+        def playrec(self, sig, cfg, out, ins, **k):
+            return 1e-3 * np.random.default_rng(0).standard_normal((len(sig), len(ins)))
+
+    res = auto_level(Deaf(), AudioConfig(), "L", start_dbfs=-40.0)
+    assert not res.converged and "届いていません" in res.note
+
+
+def test_distortion_dominated_recording_is_flagged():
+    """A chain whose output is mostly 3rd harmonic (e.g. an overdriven or
+    unpowered mic preamp) must not be reported as a normal response."""
+    import numpy as np
+    from iem_measure.audio.backend import AudioConfig
+    from iem_measure.audio.simulated import SimulatedBackend
+    from iem_measure.dsp.analysis import WindowConfig
+    from iem_measure.dsp.sweep import SweepConfig
+    from iem_measure.measure import Calibration, MeasureRequest, run_measurement
+
+    def req():
+        return MeasureRequest(AudioConfig(samplerate=FS), SweepConfig(duration=1.0, gap=0.5),
+                              WindowConfig(), Calibration(), channel="L")
+
+    good = run_measurement(SimulatedBackend(seed=0), req())
+    assert not any("歪みが基本波" in w for w in good.warnings)
+    assert max(good.trace.meta["harmonic_energy_db"].values()) < -20
+
+    class Cubic:
+        def playrec(self, sig, cfg, out, ins, **k):
+            x = sig / max(np.max(np.abs(sig)), 1e-9)
+            y = 0.02 * x + 0.5 * (4 * x ** 3 - 3 * x)   # T3: pure 3rd harmonic of a sine
+            return np.pad(y, (100, 0))[:len(sig), None] * np.ones((1, len(ins)))
+
+    bad = run_measurement(Cubic(), req())
+    assert any("歪みが基本波" in w for w in bad.warnings)

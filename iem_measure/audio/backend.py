@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 from dataclasses import dataclass, field, asdict
 
 import numpy as np
@@ -107,28 +108,94 @@ class TestSignal:
         return np.zeros(n)
 
 
+class AbortedError(RuntimeError):
+    """Raised inside a running measurement when the user pressed "中止"."""
+
+
 class SoundDeviceBackend:
     name = "sounddevice"
 
     def __init__(self) -> None:
         import sounddevice as sd  # noqa: F401  (raises OSError if PortAudio missing)
         self.sd = sd
-        self._lock = threading.Lock()
+        self._lock = threading.Lock()          # one playrec/record at a time
+        self._dev_lock = threading.RLock()     # PortAudio device queries vs. re-initialisation
+        self._state_lock = threading.Lock()
+        self._busy = 0                         # open streams; no re-initialisation while > 0
+        self._abort = threading.Event()
+
+    # -- stream bookkeeping --------------------------------------------------
+    def _busy_enter(self) -> None:
+        with self._state_lock:
+            self._busy += 1
+
+    def _busy_exit(self) -> None:
+        with self._state_lock:
+            self._busy = max(0, self._busy - 1)
+
+    def device_signature(self) -> tuple:
+        return tuple((d.hostapi, d.name, d.max_in, d.max_out)
+                     for api in self.hostapis() for d in self.devices(api))
+
+    def refresh_devices(self) -> bool | None:
+        """Re-scan the audio devices (PortAudio caches the list at start-up).
+
+        Returns True if the list changed, False if not, ``None`` if skipped
+        because a stream is open (re-initialising would break it).
+        """
+        with self._state_lock:
+            if self._busy:
+                return None
+            with self._dev_lock:
+                before = self.device_signature()
+                self.sd._terminate()
+                self.sd._initialize()
+                return self.device_signature() != before
+
+    def abort(self) -> None:
+        """Ask the running playrec/record to stop.  Safe from any thread: only a flag
+        is set; the thread that owns the stream stops it (closing a PortAudio stream
+        from two threads at once crashed the app)."""
+        self._abort.set()
+
+    def clear_abort(self) -> None:
+        self._abort.clear()
+
+    def _wait_stream(self) -> None:
+        """Wait for the non-blocking stream started by ``sd.playrec``/``sd.rec``."""
+        sd = self.sd
+        while True:
+            try:
+                st = sd.get_stream()
+            except Exception:
+                break
+            if not st.active:
+                break
+            if self._abort.is_set():
+                try:
+                    sd.stop()
+                except Exception:
+                    pass
+                raise AbortedError("測定を中止しました")
+            time.sleep(0.02)
+        sd.wait()
 
     # -- enumeration -------------------------------------------------------
     def hostapis(self) -> list[str]:
-        return [h["name"] for h in self.sd.query_hostapis()]
+        with self._dev_lock:
+            return [h["name"] for h in self.sd.query_hostapis()]
 
     def devices(self, hostapi: str) -> list[DeviceInfo]:
-        apis = self.sd.query_hostapis()
-        out = []
-        for i, d in enumerate(self.sd.query_devices()):
-            api = apis[d["hostapi"]]["name"]
-            if api != hostapi:
-                continue
-            out.append(DeviceInfo(i, d["name"], api, d["max_input_channels"],
-                                  d["max_output_channels"], d["default_samplerate"]))
-        return out
+        with self._dev_lock:
+            apis = self.sd.query_hostapis()
+            out = []
+            for i, d in enumerate(self.sd.query_devices()):
+                api = apis[d["hostapi"]]["name"]
+                if api != hostapi:
+                    continue
+                out.append(DeviceInfo(i, d["name"], api, d["max_input_channels"],
+                                      d["max_output_channels"], d["default_samplerate"]))
+            return out
 
     def default_hostapi(self) -> str:
         apis = self.hostapis()
@@ -143,7 +210,10 @@ class SoundDeviceBackend:
             for d in devs:
                 if d.name == name and ((d.max_in > 0) if need_in else (d.max_out > 0)):
                     return d.index
-            for d in devs:  # fallback: first capable device
+            if name:   # never fall back silently: measuring the wrong device is worse than an error
+                raise RuntimeError(f"{'入力' if need_in else '出力'}デバイス「{name}」が見つかりません。"
+                                   "接続を確認するか、デバイス設定で選び直してください。")
+            for d in devs:  # nothing configured yet: first capable device
                 if (d.max_in > 0) if need_in else (d.max_out > 0):
                     return d.index
             raise RuntimeError(f"{'入力' if need_in else '出力'}デバイスが見つかりません ({cfg.hostapi})")
@@ -157,22 +227,23 @@ class SoundDeviceBackend:
 
     def supported_rates(self, cfg: AudioConfig, rates: list[int]) -> list[int]:
         """Sample rates both selected devices accept (no stream is opened)."""
-        try:
-            in_dev, out_dev = self._resolve(cfg)
-        except Exception:
-            return []
-        extra = self._extra(cfg)
-        ok = []
-        for r in rates:
+        with self._dev_lock:
             try:
-                self.sd.check_input_settings(device=in_dev, channels=1, samplerate=r, dtype="float32",
-                                             extra_settings=extra[0] if extra else None)
-                self.sd.check_output_settings(device=out_dev, channels=1, samplerate=r, dtype="float32",
-                                              extra_settings=extra[1] if extra else None)
-                ok.append(r)
+                in_dev, out_dev = self._resolve(cfg)
             except Exception:
-                pass
-        return ok
+                return []
+            extra = self._extra(cfg)
+            ok = []
+            for r in rates:
+                try:
+                    self.sd.check_input_settings(device=in_dev, channels=1, samplerate=r, dtype="float32",
+                                                 extra_settings=extra[0] if extra else None)
+                    self.sd.check_output_settings(device=out_dev, channels=1, samplerate=r, dtype="float32",
+                                                  extra_settings=extra[1] if extra else None)
+                    ok.append(r)
+                except Exception:
+                    pass
+            return ok
 
     def _friendly(self, e: Exception, cfg: AudioConfig) -> Exception:
         msg = str(e)
@@ -200,7 +271,6 @@ class SoundDeviceBackend:
         :class:`SimulatedBackend`; real hardware measured the signals itself.
         """
         sd = self.sd
-        in_dev, out_dev = self._resolve(cfg)
         data = np.asarray(signal, dtype=np.float32)
         if data.ndim == 1:
             data = data[:, None]
@@ -211,43 +281,59 @@ class SoundDeviceBackend:
             if len(out_map) != data.shape[1]:
                 raise ValueError("出力チャンネル数と信号の列数が一致しません")
         data = np.ascontiguousarray(data)
+        self._busy_enter()   # before resolving: a re-scan renumbers the devices
         try:
+            with self._dev_lock:
+                in_dev, out_dev = self._resolve(cfg)
             with self._lock:
                 rec = sd.playrec(data, samplerate=cfg.samplerate, device=(in_dev, out_dev),
                                  input_mapping=list(in_channels), output_mapping=out_map,
-                                 dtype="float32", extra_settings=self._extra(cfg), blocking=True)
+                                 dtype="float32", extra_settings=self._extra(cfg), blocking=False)
+                self._wait_stream()
+        except AbortedError:
+            raise
         except Exception as e:
             raise self._friendly(e, cfg) from e
+        finally:
+            self._busy_exit()
         return np.asarray(rec, dtype=np.float64)
 
     def record(self, seconds: float, cfg: AudioConfig, in_channels: list[int]) -> np.ndarray:
-        in_dev, _ = self._resolve(cfg)
         extra = self._extra(cfg)
+        self._busy_enter()
         try:
+            with self._dev_lock:
+                in_dev, _ = self._resolve(cfg)
             with self._lock:
                 rec = self.sd.rec(int(seconds * cfg.samplerate), samplerate=cfg.samplerate,
                                   device=in_dev, mapping=list(in_channels), dtype="float32",
-                                  extra_settings=extra[0] if extra else None, blocking=True)
+                                  extra_settings=extra[0] if extra else None, blocking=False)
+                self._wait_stream()
+        except AbortedError:
+            raise
         except Exception as e:
             raise self._friendly(e, cfg) from e
+        finally:
+            self._busy_exit()
         return np.asarray(rec, dtype=np.float64)
-
-    def abort(self) -> None:
-        try:
-            self.sd.stop()
-        except Exception:
-            pass
 
     def monitor(self, cfg: AudioConfig, in_channels: list[int], signal: str,
                 level_dbfs: float, out_channel: int) -> LevelMonitor:
-        return _SDMonitor(self, cfg, in_channels, signal, level_dbfs, out_channel)
+        self._busy_enter()
+        try:
+            return _SDMonitor(self, cfg, in_channels, signal, level_dbfs, out_channel)
+        except BaseException:
+            self._busy_exit()
+            raise
 
 
 class _SDMonitor(LevelMonitor):
     def __init__(self, be: SoundDeviceBackend, cfg: AudioConfig, in_channels: list[int],
                  signal: str, level: float, out_channel: int):
         sd = be.sd
-        in_dev, out_dev = be._resolve(cfg)
+        self._be = be
+        with be._dev_lock:
+            in_dev, out_dev = be._resolve(cfg)
         self._peak = np.zeros(len(in_channels))
         self._ms = np.zeros(len(in_channels))
         self._clip = False
@@ -294,8 +380,12 @@ class _SDMonitor(LevelMonitor):
                                      callback=lambda o, f, t, s: on_output(o, f),
                                      extra_settings=extra[1] if extra else None)
                 self._streams.append(so)
-        for s in self._streams:
-            s.start()
+        try:
+            for s in self._streams:
+                s.start()
+        except BaseException:
+            self.stop(release=False)
+            raise
 
     def levels(self):
         with self._lock:
@@ -310,14 +400,16 @@ class _SDMonitor(LevelMonitor):
             c, self._clip = self._clip, False
         return c
 
-    def stop(self) -> None:
-        for s in self._streams:
+    def stop(self, release: bool = True) -> None:
+        streams, self._streams = self._streams, []
+        for s in streams:
             try:
                 s.stop()
                 s.close()
             except Exception:
                 pass
-        self._streams = []
+        if release and streams:
+            self._be._busy_exit()
 
 
 def create_backend(prefer_sim: bool = False):

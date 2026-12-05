@@ -45,6 +45,8 @@ class Trace:
     match_phase_deg: np.ndarray | None = None # same, peak-aligned [deg]
     ild_db: np.ndarray | None = None          # center drive L − R level [dB]
     itd_ms: np.ndarray | None = None          # center drive L − R group delay [ms]
+    snr_db: np.ndarray | None = None          # signal-to-noise ratio on GRID [dB] (None: not estimated)
+    noise_unit_db: np.ndarray | None = None   # measurement noise per unit window energy on GRID [dB]
     meta: dict = field(default_factory=dict)
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
 
@@ -65,7 +67,7 @@ class Trace:
 
 
 _ARRAYS = ("mag_db", "phase_deg", "ir", "cal_db", "impedance", "z_phase_deg",
-           "crosstalk_l", "crosstalk_r", "match_db", "match_phase_deg", "ild_db", "itd_ms")
+           "crosstalk_l", "crosstalk_r", "match_db", "match_phase_deg", "ild_db", "itd_ms", "snr_db", "noise_unit_db")
 
 
 def save_project(path: str | Path, traces: list[Trace], view: dict | None = None) -> None:
@@ -107,7 +109,8 @@ def load_project(path: str | Path) -> tuple[list[Trace], dict]:
                 impedance=arrs.get("impedance"), z_phase_deg=arrs.get("z_phase_deg"),
                 crosstalk_l=arrs.get("crosstalk_l"), crosstalk_r=arrs.get("crosstalk_r"),
                 match_db=arrs.get("match_db"), match_phase_deg=arrs.get("match_phase_deg"),
-                ild_db=arrs.get("ild_db"), itd_ms=arrs.get("itd_ms"),
+                ild_db=arrs.get("ild_db"), itd_ms=arrs.get("itd_ms"), snr_db=arrs.get("snr_db"),
+                noise_unit_db=arrs.get("noise_unit_db"),
                 meta=e.get("meta", {}), id=e["id"]))
     return traces, meta.get("view", {})
 
