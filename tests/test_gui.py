@@ -241,3 +241,104 @@ def test_calibration_dialog_load_folder(app, tmp_path):
     d._from_sensitivity()
     c, _ = d.values()
     assert c.spl_calibrated and abs(c.spl_offset_db - 133.19) < 0.01
+
+
+def test_device_watcher_notifies_on_change(app, monkeypatch):
+    """Plugging/unplugging a device while the app runs is reported to the GUI."""
+    import iem_measure.ui.devicewatch as dw
+
+    state = {"sig": 0, "results": [None, True]}     # first re-scan: busy, then: changed
+
+    class FakeBackend:
+        def refresh_devices(self):
+            return state["results"].pop(0) if state["results"] else False
+
+    monkeypatch.setattr(dw, "system_signature", lambda: state["sig"])
+    w = dw.DeviceWatcher(FakeBackend(), interval=0.05)
+    got = []
+    w.changed.connect(lambda: got.append(1))
+    w.start()
+    try:
+        import time
+        time.sleep(0.2)                              # let the watcher take its baseline first
+        state["sig"] = 1                             # a device appears
+        _wait(app, lambda: got, timeout=5)
+    finally:
+        w.stop()
+    assert got == [1] and not w.isRunning()
+
+
+def test_abort_during_measurement_is_quiet(app, monkeypatch):
+    """Pressing 中止 must end the job without an error dialog or a crash."""
+    from PySide6.QtWidgets import QMessageBox
+    shown = []
+    for name in ("critical", "warning", "information"):
+        monkeypatch.setattr(QMessageBox, name, staticmethod(lambda *a, **k: shown.append(a) or QMessageBox.Ok))
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(lambda *a, **k: QMessageBox.Yes))
+    from iem_measure.audio.backend import AbortedError
+    from iem_measure.ui.main_window import MainWindow
+    import iem_measure.ui.main_window as mw
+    import threading
+
+    started, release = threading.Event(), threading.Event()
+
+    def slow(backend, req):
+        started.set()
+        release.wait(5)
+        raise AbortedError("測定を中止しました")
+
+    monkeypatch.setattr(mw, "run_measurement", slow)
+    w = MainWindow()
+    w.show()
+    w.start_measurement()
+    _wait(app, started.is_set, timeout=5)
+    w.cancel_measurement()
+    release.set()
+    _wait(app, lambda: w._task is None and w._job is None, timeout=10)
+    assert not shown
+    assert w.panel.status.text() == "中止しました"
+    w.close()
+
+
+def test_closing_level_check_stops_auto_adjust(app):
+    """Closing the dialog while the auto adjustment plays sweeps must stop them at once."""
+    import threading
+    import time
+    from iem_measure.audio.backend import AbortedError, AudioConfig
+    from iem_measure.ui.dialogs import LevelCheckDialog
+
+    class Backend:
+        def __init__(self):
+            self.flag = threading.Event()
+            self.calls = 0
+
+        def abort(self):
+            self.flag.set()
+
+        def clear_abort(self):
+            self.flag.clear()
+
+        def playrec(self, sig, cfg, out, ins, **k):
+            self.calls += 1
+            if self.flag.wait(10):
+                raise AbortedError("中止")
+            return np.zeros((len(sig), 1))
+
+    import numpy as np
+    be = Backend()
+    d = LevelCheckDialog(be, AudioConfig(), -20, duration=0.5)
+    d.show()
+    d._auto()
+    _wait(app, lambda: be.calls == 1, timeout=5)
+    t0 = time.time()
+    d.reject()
+    assert time.time() - t0 < 2.0
+    assert not d._task.is_running() and be.calls == 1 and not be.flag.is_set()
+    assert not d.auto_applied
+
+
+def test_window_dialog_carries_min_snr(app):
+    from iem_measure.dsp.analysis import WindowConfig
+    from iem_measure.ui.dialogs import WindowDialog
+    d = WindowDialog(WindowConfig(min_snr_db=12.0))
+    assert d.value().min_snr_db == 12.0 and WindowConfig().min_snr_db == 10.0

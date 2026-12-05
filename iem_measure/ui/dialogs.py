@@ -12,11 +12,12 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, 
                                QMessageBox, QPushButton, QSpinBox, QVBoxLayout, QWidget)
 
 from ..audio.backend import SIM_HOSTAPI, AudioConfig
+from ..audio.winfx import enhancement_warnings
 from ..dsp.analysis import WindowConfig
 from ..calfiles import (CalibrationSet, CouplerInfo, find_calibration_set, read_coupler_info,
                         spl_offset_from_sensitivity)
 from ..fileio import load_calibration
-from ..measure import Calibration, measure_spl_offset
+from ..measure import Calibration, auto_level, measure_calibrator
 from .worker import Task
 
 SAMPLE_RATES = [44100, 48000, 88200, 96000, 176400, 192000]
@@ -67,8 +68,17 @@ class AudioSettingsDialog(QDialog):
         gf.addRow("右 IEM 出力 ch", self.out_r)
         lay.addWidget(g)
 
-        self.excl = QCheckBox("WASAPI 排他モード (OS ミキサーをバイパス)")
+        self.excl = QCheckBox("WASAPI 排他モード (OS ミキサーと Windows のオーディオ拡張をバイパス)")
+        self.excl.setToolTip("排他モードでは Windows のミキサーと「オーディオ拡張」(自動ゲイン・ノイズ抑制など) を通りません。\n"
+                             "デバイスの設定サンプリング周波数を自由に選べますが、他のアプリは同じデバイスを使えなくなります。")
         lay.addWidget(self.excl)
+        self.fx_lbl = QLabel("")
+        self.fx_lbl.setObjectName("warn")
+        self.fx_lbl.setWordWrap(True)
+        lay.addWidget(self.fx_lbl)
+        self.dev_note = QLabel("")
+        self.dev_note.setObjectName("muted")
+        lay.addWidget(self.dev_note)
         self.asio = QCheckBox("ASIO ドライバを有効にする (再起動後に反映)")
         self.asio.setChecked(asio_enabled)
         self.asio.setVisible(sys.platform == "win32")
@@ -97,6 +107,9 @@ class AudioSettingsDialog(QDialog):
         self.in_dev.currentIndexChanged.connect(self._limits)
         self.out_dev.currentIndexChanged.connect(self._limits)
         self.excl.toggled.connect(self._check_rates)
+        for sig in (self.api.currentTextChanged, self.in_dev.currentIndexChanged,
+                    self.out_dev.currentIndexChanged, self.excl.toggled):
+            sig.connect(self._update_fx)
         i = self.api.findText(self.cfg.hostapi)
         self.api.setCurrentIndex(max(i, 0))
         self._fill_devices(self.api.currentText())
@@ -108,6 +121,29 @@ class AudioSettingsDialog(QDialog):
         self.out_l.setValue(self.cfg.out_left)
         self.out_r.setValue(self.cfg.out_right)
         self.excl.setChecked(self.cfg.exclusive)
+        self._update_fx()
+
+    def _update_fx(self, *_):
+        """Warn when Windows enhancements may be active on the selected devices."""
+        if not hasattr(self, "fx_lbl") or not hasattr(self, "excl"):
+            return
+        c = self.result_config_preview()
+        w = enhancement_warnings(c.hostapi, c.in_device, c.out_device, c.exclusive)
+        self.fx_lbl.setText("⚠ " + "\n".join(w) if w else "")
+
+    def refresh_devices(self):
+        """Re-read the device list (a device was plugged in / removed while this dialog is open)."""
+        cur = self.result_config_preview()
+        self.cfg.in_device, self.cfg.out_device = cur.in_device, cur.out_device
+        self._fill_devices(self.api.currentText())
+        self._update_fx()
+        now = self.result_config_preview()
+        lost = [n for n, m in ((cur.in_device, now.in_device), (cur.out_device, now.out_device)) if n and n != m]
+        self.dev_note.setObjectName("warn" if lost else "muted")
+        self.dev_note.style().unpolish(self.dev_note)
+        self.dev_note.style().polish(self.dev_note)
+        self.dev_note.setText("デバイスの変更を検出し、一覧を更新しました。"
+                              + (f"\n⚠ 選択していたデバイスが見つかりません: {', '.join(lost)}" if lost else ""))
 
     def _fill_devices(self, api: str):
         be = self.backends.get(api)
@@ -241,9 +277,14 @@ class LevelMeter(QWidget):
 
 
 class LevelCheckDialog(QDialog):
-    def __init__(self, backend, cfg: AudioConfig, level_dbfs: float, parent=None):
+    def __init__(self, backend, cfg: AudioConfig, level_dbfs: float, parent=None,
+                 f1: float = 20.0, f2: float = 20000.0, channel: str = "L",
+                 duration: float = 2.0):
         super().__init__(parent)
         self.setWindowTitle("レベル確認")
+        self.f1, self.f2, self.duration = f1, f2, duration
+        self.auto_applied = False
+        self._task = None
         self.setMinimumWidth(520)
         self.backend, self.cfg = backend, cfg
         self.monitor = None
@@ -258,10 +299,33 @@ class LevelCheckDialog(QDialog):
         self.ch.addItem(f"左 IEM (出力 ch {cfg.out_left})", cfg.out_left)
         self.ch.addItem(f"右 IEM (出力 ch {cfg.out_right})", cfg.out_right)
         f.addRow("出力先", self.ch)
+        if channel == "R":
+            self.ch.setCurrentIndex(1)
         self.level = QDoubleSpinBox(decimals=1, minimum=-80, maximum=0, suffix=" dBFS")
         self.level.setValue(level_dbfs)
         f.addRow("出力レベル", self.level)
         lay.addLayout(f)
+
+        g = QGroupBox("ゲイン自動校正")
+        gl = QVBoxLayout(g)
+        r = QHBoxLayout()
+        r.addWidget(QLabel("目標ピーク"))
+        self.target = QDoubleSpinBox(decimals=1, minimum=-30, maximum=-1, suffix=" dBFS")
+        self.target.setValue(-9.0)
+        self.target.setToolTip("測定時のマイク入力ピークの目標 (推奨 -12 〜 -6 dBFS)")
+        r.addWidget(self.target)
+        self.auto_btn = QPushButton("自動調整")
+        self.auto_btn.setToolTip("実測と同じ長さのスイープを数回再生し、マイク入力ピークが目標になる出力レベルを求めます。\n"
+                                 "低いレベル (-40 dBFS) から段階的に上げます。")
+        self.auto_btn.clicked.connect(self._auto)
+        r.addWidget(self.auto_btn)
+        r.addStretch(1)
+        gl.addLayout(r)
+        self.auto_lbl = QLabel("")
+        self.auto_lbl.setWordWrap(True)
+        self.auto_lbl.setObjectName("muted")
+        gl.addWidget(self.auto_lbl)
+        lay.addWidget(g)
 
         self.meters = []
         chans = [("マイク", cfg.mic_channel)] + ([("ループバック", cfg.ref_channel)] if cfg.ref_enabled else [])
@@ -301,6 +365,36 @@ class LevelCheckDialog(QDialog):
 
     def _in_channels(self):
         return [self.cfg.mic_channel] + ([self.cfg.ref_channel] if self.cfg.ref_enabled else [])
+
+    def _auto(self):
+        self._stop()
+        self.auto_btn.setEnabled(False)
+        self.btn.setEnabled(False)
+        self.auto_lbl.setText("調整中… (スイープを再生します)")
+        ch = "L" if self.ch.currentData() == self.cfg.out_left else "R"
+        start = min(self.level.value(), -40.0)
+        if hasattr(self.backend, "clear_abort"):
+            self.backend.clear_abort()
+        self._task = Task(auto_level, self._auto_done, self._auto_failed, self.backend, self.cfg, ch,
+                          self.f1, self.f2, start, self.target.value(),
+                          duration=self.duration, parent=self)
+
+    def _auto_done(self, res):
+        if not self.isVisible():
+            return
+        self.auto_btn.setEnabled(True)
+        self.btn.setEnabled(True)
+        self.level.setValue(res.level_dbfs)
+        self.auto_applied = True
+        trail = " → ".join(f"{lv:.0f}/{pk:.1f}" for lv, pk in res.steps)
+        head = ("✔ 調整完了 " + res.note) if res.converged else "⚠ " + res.note
+        self.auto_lbl.setText(f"{head}\n出力レベル {res.level_dbfs:.1f} dBFS で入力ピーク {res.peak_dbfs:.1f} dBFS "
+                              f"(試行: {trail})")
+
+    def _auto_failed(self, msg):
+        self.auto_btn.setEnabled(True)
+        self.btn.setEnabled(True)
+        self.auto_lbl.setText(f"失敗: {msg}")
 
     def toggle(self):
         if self.monitor:
@@ -348,6 +442,15 @@ class LevelCheckDialog(QDialog):
 
     def done(self, r):
         self._stop()
+        t = self._task
+        if t is not None and t.is_running():
+            # Closing while the auto adjustment still plays sweeps: stop it now
+            # instead of letting it play on behind a closed dialog.
+            self.backend.abort()
+            t.thread.quit()          # leaves the worker's event loop once run() returns
+            t.thread.wait(5000)
+            if hasattr(self.backend, "clear_abort"):
+                self.backend.clear_abort()
         super().done(r)
 
 
@@ -574,14 +677,23 @@ class CalibrationDialog(QDialog):
         self.cal_btn.setEnabled(False)
         self.cal_status.setText("測定中…")
         ref = self.ref_spl.currentData()
-        self._task = Task(measure_spl_offset, self._cal_done, self._cal_failed,
+        if hasattr(self.backend, "clear_abort"):
+            self.backend.clear_abort()
+        self._task = Task(measure_calibrator, self._cal_done, self._cal_failed,
                           self.backend, self.cfg, ref, parent=self)
 
     def _cal_done(self, res):
-        off, level = res
+        if isinstance(res, tuple):                  # (offset, level) only
+            off, level = res
+            detail = ""
+        else:
+            off, level = res.offset_db, res.level_dbfs
+            detail = f" [{res.freq_hz:.0f} Hz, SNR {res.snr_db:.0f} dB, 変動 {res.spread_db:.2f} dB]"
+            if abs(res.freq_hz - 1000.0) > 20:
+                detail += "  ⚠ 1 kHz から外れています。校正器の周波数を確認してください"
         self.offset.setValue(off)
         self.use_spl.setChecked(True)
-        msg = f"校正器の読み: {level:.2f} dBFS → オフセット {off:.2f} dB"
+        msg = f"校正器の読み: {level:.2f} dBFS → オフセット {off:.2f} dB{detail}"
         # implied input full scale for the stated sensitivity (sanity check)
         sens = self.sens.value()
         if sens > 0:
@@ -617,6 +729,10 @@ class WindowDialog(QDialog):
         f.addRow("ピーク前", self.pre)
         f.addRow("ピーク後", self.post)
         f.addRow("テーパー比率", self.taper)
+        self.snr = QDoubleSpinBox(decimals=1, minimum=0, maximum=40, suffix=" dB")
+        self.snr.setValue(w.min_snr_db)
+        self.snr.setToolTip("ノイズ床から推定した SNR がこの値未満の周波数は表示しません。0 で無効 (すべて表示)。")
+        f.addRow("最小 SNR", self.snr)
         note = QLabel("ピーク後の窓が長いほど低域の分解能が上がり、ノイズの影響は増えます。\n"
                       "カップラー測定では 100〜500 ms が目安です。")
         note.setObjectName("muted")
@@ -627,4 +743,4 @@ class WindowDialog(QDialog):
         f.addRow(bb)
 
     def value(self) -> WindowConfig:
-        return WindowConfig(self.pre.value(), self.post.value(), self.taper.value())
+        return WindowConfig(self.pre.value(), self.post.value(), self.taper.value(), self.snr.value())

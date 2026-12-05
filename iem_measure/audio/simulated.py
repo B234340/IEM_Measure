@@ -193,6 +193,12 @@ class SimulatedBackend:
     def abort(self) -> None:
         pass
 
+    def clear_abort(self) -> None:
+        pass
+
+    def refresh_devices(self):
+        return False
+
     def monitor(self, cfg: AudioConfig, in_channels: list[int], signal: str,
                 level_dbfs: float, out_channel: int) -> LevelMonitor:
         return _SimMonitor(self, cfg, in_channels, signal, level_dbfs, out_channel)

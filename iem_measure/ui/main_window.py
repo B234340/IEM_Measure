@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox,
 
 from .. import APP_NAME, __version__
 from ..audio.backend import SIM_HOSTAPI, AudioConfig, create_backend
+from ..audio.winfx import enhancement_warnings
 from ..audio.simulated import SIM_IN, SIM_OUT, SimulatedBackend
 from ..dsp.analysis import WindowConfig, find_peak, group_delay_ms, thd_ratio
 from ..dsp.curves import average_db, normalization_offset, smooth_db, smooth_linear
@@ -28,6 +29,7 @@ from ..measure import (Calibration, ImpedanceRequest, MeasureRequest, SpatialReq
                        run_impedance_measurement, run_measurement, run_spatial_measurement)
 from ..model import (KIND_DERIVED, KIND_IMPORT, KIND_MEAS, KIND_TARGET, PALETTE, Trace,
                      load_project, save_project)
+from .devicewatch import DeviceWatcher
 from .dialogs import AudioSettingsDialog, CalibrationDialog, LevelCheckDialog, WindowDialog
 from .measure_panel import MeasurePanel
 from .paths import data_dir, settings as app_settings
@@ -90,6 +92,13 @@ class MainWindow(QMainWindow):
         if geo is not None:
             self.restoreGeometry(geo)
         QTimer.singleShot(0, self._restore_autosave)
+        self._settings_dlg = None
+        self._fx_asked: set = set()
+        self._watcher = None
+        if self.real is not None:
+            self._watcher = DeviceWatcher(self.real, parent=self)
+            self._watcher.changed.connect(self._devices_changed)
+            self._watcher.start()
 
     # ------------------------------------------------------------------ settings
     def _load_json(self, key, cls):
@@ -1174,6 +1183,20 @@ class MainWindow(QMainWindow):
                 return QMessageBox.warning(
                     self, "空間特性測定",
                     "左右の出力チャンネルが同じです。デバイス設定で L/R の出力 ch を分けてください。")
+        missing = self._missing_devices()
+        if missing:
+            return QMessageBox.warning(
+                self, "測定", "設定したオーディオデバイスが接続されていません:\n  " + "\n  ".join(missing)
+                + "\n\n接続し直すか、デバイス設定で別のデバイスを選んでください。")
+        fx = self._fx_warnings()
+        key = (self.audio.hostapi, self.audio.in_device, self.audio.out_device, self.audio.exclusive)
+        if fx and key not in self._fx_asked:
+            r = QMessageBox.question(self, "Windows のオーディオ拡張", fx[0] + "\n\nこのまま測定しますか？",
+                                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if r != QMessageBox.Yes:
+                return
+            self._fx_asked.add(key)
+        self._backend().clear_abort()
         self._save_settings()
         self._job = job
         self._job_traces = []
@@ -1215,7 +1238,8 @@ class MainWindow(QMainWindow):
             sweep = SweepConfig.from_dict(sweep.to_dict())
             sweep.gap = max(sweep.gap, step["room_post_ms"] / 1000.0 + 0.3)
             window = WindowConfig(pre_ms=self.window_cfg.pre_ms,
-                                  post_ms=step["room_post_ms"], taper=self.window_cfg.taper)
+                                  post_ms=step["room_post_ms"], taper=self.window_cfg.taper,
+                                  min_snr_db=self.window_cfg.min_snr_db)
         if step.get("mode") == "spatial":
             req = SpatialRequest(audio=self.audio, sweep=sweep, window=window, name=step["name"],
                                  sides=step["channel"])
@@ -1287,8 +1311,11 @@ class MainWindow(QMainWindow):
 
     def _measure_failed(self, msg: str):
         self._task = None
+        aborted = self._cancel and "AbortedError" in msg
         self._cancel = True
         self._finish_job()
+        if aborted:
+            return      # the user pressed 中止: not an error
         QMessageBox.critical(self, "測定エラー", f"測定に失敗しました。\n\n{msg}\n\n"
                              "デバイス設定 (ドライバ、チャンネル、サンプリング周波数) を確認してください。")
 
@@ -1313,6 +1340,7 @@ class MainWindow(QMainWindow):
             self._autosave()
         self._queue = []
         self._job = None
+        self._backend().clear_abort()
 
     def cancel_measurement(self):
         if self._task is None and not self._queue:
@@ -1333,7 +1361,10 @@ class MainWindow(QMainWindow):
 
     def audio_settings(self):
         dlg = AudioSettingsDialog(self._backends_by_api(), self.audio, self.asio_enabled, self.real_err, self)
-        if dlg.exec():
+        self._settings_dlg = dlg
+        ok = dlg.exec()
+        self._settings_dlg = None
+        if ok:
             self.audio = dlg.result_config()
             if dlg.asio.isChecked() != self.asio_enabled:
                 self.asio_enabled = dlg.asio.isChecked()
@@ -1341,9 +1372,47 @@ class MainWindow(QMainWindow):
             self._save_settings()
             self._update_info()
 
+    def _missing_devices(self) -> list[str]:
+        """Configured devices that are not connected right now (empty for the demo backend)."""
+        a = self.audio
+        if a.hostapi == SIM_HOSTAPI or self.real is None:
+            return []
+        try:
+            devs = self.real.devices(a.hostapi)
+        except Exception:
+            return []
+        out = []
+        if a.in_device and not any(d.name == a.in_device and d.max_in > 0 for d in devs):
+            out.append(f"入力: {a.in_device}")
+        if a.out_device and not any(d.name == a.out_device and d.max_out > 0 for d in devs):
+            out.append(f"出力: {a.out_device}")
+        return out
+
+    def _fx_warnings(self) -> list[str]:
+        a = self.audio
+        if a.hostapi == SIM_HOSTAPI:
+            return []
+        return enhancement_warnings(a.hostapi, a.in_device, a.out_device, a.exclusive)
+
+    def _devices_changed(self):
+        """The watcher found a different set of audio devices."""
+        if self._settings_dlg is not None:
+            self._settings_dlg.refresh_devices()
+        self._update_info()
+        missing = self._missing_devices()
+        if missing:
+            self.statusBar().showMessage("オーディオデバイスが取り外されました: " + " / ".join(missing), 10000)
+        else:
+            self.statusBar().showMessage("オーディオデバイスの変更を検出しました", 6000)
+
     def level_check(self):
-        dlg = LevelCheckDialog(self._backend(), self.audio, self.panel.level.value(), self)
+        sc = self.panel.sweep_config()
+        dlg = LevelCheckDialog(self._backend(), self.audio, self.panel.level.value(), self,
+                               f1=sc.f1, f2=sc.f2, duration=sc.duration,
+                               channel=self.panel.ch_group.checkedButton().property("val")[0])
         dlg.exec()
+        if dlg.auto_applied:
+            self.panel.level.setValue(dlg.level.value())
 
     def calibration(self):
         dlg = CalibrationDialog(self._backend(), self.audio, self.calib, self.cal_paths, self,
@@ -1362,6 +1431,8 @@ class MainWindow(QMainWindow):
             f"{a.hostapi}\n入力: {a.in_device or '(既定)'}  ch{a.mic_channel}{ref}\n"
             f"出力: {a.out_device or '(既定)'}  L=ch{a.out_left} R=ch{a.out_right}\n{a.samplerate} Hz"
             + ("  排他" if a.exclusive else ""))
+        notes = [f"⚠ 未接続 — {m}" for m in self._missing_devices()] + self._fx_warnings()
+        self.panel.dev_label.setText(self.panel.dev_label.text() + ("\n" + "\n".join(notes) if notes else ""))
         cal = [f"表示単位: {self.calib.unit}"]
         if self.calib.spl_calibrated:
             cal[0] += f" (オフセット {self.calib.spl_offset_db:+.2f} dB)"
@@ -1622,6 +1693,12 @@ class MainWindow(QMainWindow):
         if not self._confirm_discard():
             e.ignore()
             return
+        if self._task is not None and self._task.is_running():
+            self._backend().abort()
+            self._task.thread.quit()
+            self._task.thread.wait(10000)   # a QThread destroyed while running aborts the process
+        if self._watcher is not None:
+            self._watcher.stop()
         self._save_settings()
         self._autosave()
         e.accept()
